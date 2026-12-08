@@ -1,0 +1,8 @@
+# Install in the environment used for the benchmark, alongside the repo.
+pycocotools==2.0.11
+# Model backends are optional; install only what the run requires.
+# YOLO: ultralytics==8.4.223 (also available as the repo's [yolo] extra)
+# D-FINE-seg: dfine-seg==0.8.2 (use an isolated environment if needed)
+# Mask R-CNN: torchvision, provided by environment.yml
+# Mask2Former / RF-DETR: transformers, provided by environment.yml
+# Transformers training additionally requires accelerate>=1.1

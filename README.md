@@ -190,3 +190,13 @@ are not stored in new exports. Base-model training balances capture setups by
 Sample ID, assigning each sample equal total weight across its images. Images
 without a Sample ID are weighted individually. Detector-only training continues
 to use its existing image-shuffling policy.
+
+## External segmentation benchmarks
+
+The [benchmark suite](flowsis/benchmarks/README.md) compares FlowSIS with YOLO26,
+D-FINE-seg, Mask R-CNN, Mask2Former, and RF-DETR on frozen, identical dataset
+splits using shared full-image evaluation. Install the shared evaluator with
+`pip install -e '.[benchmark]'` in the FlowSIS environment; add `[yolo]` or use a
+separate `[dfine-seg]` environment for the corresponding native backend.
+Run `flowsis-benchmark --help` or `python -m flowsis.benchmarks --help`.
+The [design note](flowsis/benchmarks/DESIGN.md) explains experimental tradeoffs.

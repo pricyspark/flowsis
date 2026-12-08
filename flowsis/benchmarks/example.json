@@ -1,0 +1,29 @@
+{
+  "dataset": "../../data/segmentation-benchmark",
+  "run_dir": "../../outputs/benchmarks/yolo26s-seed42-evaluation",
+  "model": {
+    "backend": "yolo",
+    "name": "yolo26s",
+    "checkpoint": "../../pretrained/yolo26s-seg.pt",
+    "device": "cuda:0",
+    "options": {"imgsz": 640, "half": false}
+  },
+  "splits": {"train": "train", "validation": "validation", "test": "test"},
+  "evaluation": {
+    "score_cutoff": 0.001,
+    "mask_threshold": 0.5,
+    "max_detections": 100,
+    "batch_size": 1,
+    "bootstrap_repetitions": 1000,
+    "seed": 42
+  },
+  "training": {
+    "output_dir": "../../outputs/benchmarks/yolo26s-seed42-training",
+    "seed": 42,
+    "epochs": 100,
+    "batch_size": 4,
+    "num_workers": 0,
+    "log_megabytes": 2,
+    "native": {"imgsz": 640, "amp": false, "patience": 0}
+  }
+}

@@ -11,11 +11,15 @@ requires-python = ">=3.10"
 
 [project.optional-dependencies]
 prompt-generation = ["openai>=1.68"]
+benchmark = ["pycocotools==2.0.11"]
+yolo = ["ultralytics==8.4.223"]
+dfine-seg = ["dfine-seg==0.8.2"]
 
 [tool.setuptools.packages.find]
 include = ["flowsis*"]
 
 [project.scripts]
+flowsis-benchmark = "flowsis.benchmarks.__main__:main"
 flowsis-live-detector = "flowsis.cli.deploy.live_detector:main"
 flowsis-live-base = "flowsis.cli.deploy.live_base:main"
 flowsis-evaluate-detector = "flowsis.cli.eval.evaluate_detector:main"
