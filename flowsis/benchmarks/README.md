@@ -47,12 +47,39 @@ Saved-frame exports may contain multiple short runs per original recording,
 including single-frame runs. All eligible frames are retained; manifest samples
 preserve `video_id`, `sequence_id`, frame index, and timestamp. Bootstrap grouping
 uses capture session or original video, so separate runs are not independent recordings.
-Whole original recordings must remain in one split; section exports sharing a
-recording between training and evaluation fail the grouping checks.
+By default, whole original recordings must remain in one split; section exports
+sharing a recording between training and evaluation fail the grouping checks.
 Preparation defaults to requiring session separation too. For sample holdouts,
 pass `--split-by sample` to `prepare` or the pilot runner: shared sessions and
 physical tools are allowed, while sample IDs and original videos remain disjoint.
 This option validates existing assignments; it never changes the source splits.
+
+For development comparisons or GPU memory/throughput diagnostics using an
+existing section-split export, explicitly pass `--split-by section`:
+
+```bash
+python -m flowsis.benchmarks prepare \
+  --source ../flowsis-data/exports/combined-sections \
+  --output outputs/benchmarks/combined-sections-snapshot \
+  --dataset-version combined-sections-development-v1 \
+  --split-by section
+```
+
+This option preserves every existing split assignment and the shared class
+vocabulary. It permits shared original recordings and video capture IDs, but
+requires each video frame to have a recording identity, a split-disjoint
+`sequence_id` and a nonnegative integer `frame_index`. Repeated frames identified
+by video ID or video path are rejected. Still-image capture IDs remain disjoint,
+and duplicate image identities/pixels, invalid masks and unsupported ignored
+regions remain errors. The manifest records `split_grouping: section` and
+`evaluation_scope: within_recording_sections`. The session default is unchanged.
+This explicit import mode was implemented with Codex assistance.
+
+Use the resulting snapshot as the GPU-sharing script's first argument. The
+source export's referenced image/mask assets must exist locally; preparation
+materializes them into the snapshot without changing the source export. Results
+from this snapshot describe held-out sections of familiar recordings, not
+generalization to recordings absent from training.
 
 Missing or duplicate image IDs, capture groups crossing splits, identical images crossing
 splits, invalid masks, explicitly incomplete annotations, and nonempty ignored

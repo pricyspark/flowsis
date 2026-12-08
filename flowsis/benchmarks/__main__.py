@@ -18,9 +18,9 @@ def main() -> None:
     prepare.add_argument("--dataset-version", required=True)
     prepare.add_argument(
         "--split-by",
-        choices=("sample", "session"),
+        choices=("sample", "session", "section"),
         default="session",
-        help="Validate sample/video separation, optionally requiring session separation (default). Does not reassign splits.",
+        help="Validate existing sample/video or session separation (default); section explicitly allows shared recordings with disjoint sequences/frames. Never reassigns splits.",
     )
     comparison = commands.add_parser(
         "compare", help="Compare completed runs with identical evaluation protocols."

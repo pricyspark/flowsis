@@ -28,7 +28,7 @@ def prepare_dataset(
     destination: Path,
     dataset_version: str,
     *,
-    split_by: Literal["sample", "session"] = "session",
+    split_by: Literal["sample", "session", "section"] = "session",
 ) -> None:
     """Freeze full images, exact RLE masks, existing splits, and their content hashes."""
     from datasets import ClassLabel, DatasetDict
@@ -42,8 +42,8 @@ def prepare_dataset(
     from flowsis.data.masks import load_mask_bundle
     from flowsis.data.object_records import get_object_feature_schema
 
-    if split_by not in {"sample", "session"}:
-        raise ValueError("split_by must be sample or session.")
+    if split_by not in {"sample", "session", "section"}:
+        raise ValueError("split_by must be sample, session or section.")
     if destination.exists():
         raise FileExistsError(f"Prepared dataset already exists: {destination}")
     loaded = load_local_dataset(source)
@@ -67,6 +67,7 @@ def prepare_dataset(
         samples, splits, hashes = [], {}, {}
         identities: set[str] = set()
         groups: dict[tuple[str, str], str] = {}
+        video_frames: set[tuple[str, str, int]] = set()
         group_fields = ["sample_id", "video_id", "video_path"]
         if split_by == "session":
             group_fields.append("capture_session_id")
@@ -85,7 +86,32 @@ def prepare_dataset(
                         f"Missing or duplicate image identity: {identity!r}"
                     )
                 identities.add(identity)
-                for field in group_fields:
+                fields = group_fields
+                if split_by == "section":
+                    recording_fields = [
+                        field for field in ("video_id", "video_path") if row.get(field)
+                    ]
+                    if recording_fields or row.get("sequence_id"):
+                        frame_index = row.get("frame_index")
+                        if (
+                            not recording_fields
+                            or not row.get("sequence_id")
+                            or type(frame_index) is not int
+                            or frame_index < 0
+                        ):
+                            raise ValueError(
+                                f"Section frame {identity!r} needs a recording identity, "
+                                "sequence_id and nonnegative integer frame_index."
+                            )
+                        for field in recording_fields:
+                            frame = (field, str(row[field]), frame_index)
+                            if frame in video_frames:
+                                raise ValueError(f"Duplicate video frame: {frame!r}.")
+                            video_frames.add(frame)
+                        fields = ["sequence_id"]
+                    else:
+                        fields = ["sample_id"]
+                for field in fields:
                     value = str(row.get(field) or "")
                     if value:
                         previous = groups.setdefault((field, value), split_name)
@@ -196,6 +222,8 @@ def prepare_dataset(
             "samples": samples,
             "files": hashes,
         }
+        if split_by == "section":
+            manifest["evaluation_scope"] = "within_recording_sections"
         manifest["dataset_id"] = digest_json(manifest)
         write_json(stage / "manifest.json", manifest)
         stage.rename(destination)

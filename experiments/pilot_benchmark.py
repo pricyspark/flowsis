@@ -22,9 +22,9 @@ def main() -> None:
     parser.add_argument("--max-minutes", type=float, default=30)
     parser.add_argument(
         "--split-by",
-        choices=("sample", "session"),
+        choices=("sample", "session", "section"),
         default="session",
-        help="Validate the existing sample/video or session split policy; does not reassign splits.",
+        help="Validate existing splits; section allows shared recordings with disjoint sequences/frames. Does not reassign splits.",
     )
     args = parser.parse_args()
     if args.epochs < 1 or args.max_minutes <= 0:

@@ -167,6 +167,76 @@ def test_sample_split_allows_shared_sessions_but_keeps_capture_groups(
     }
 
 
+@pytest.mark.parametrize(
+    "problem,match",
+    [
+        (None, None),
+        ("sequence", "needs a recording identity"),
+        ("recording", "needs a recording identity"),
+        ("frame_index", "needs a recording identity"),
+        ("shared_sequence", "sequence_id.*crosses"),
+        ("overlap", "Duplicate video frame"),
+        ("still_capture", "sample_id.*crosses"),
+        ("pixels", "Identical image pixels"),
+    ],
+)
+def test_section_import_preserves_assignments_and_checks_boundaries(
+    tmp_path, source_dataset, problem, match
+):
+    """Explicit section import safeguards, added with Codex assistance."""
+    from datasets import DatasetDict, load_from_disk
+
+    source = source_dataset(tmp_path / "source", leak=True)
+    loaded = load_from_disk(source)
+    sections = DatasetDict()
+    for index, (name, split) in enumerate(loaded.items()):
+        split = split.remove_columns("sample_id").add_column(
+            "sample_id",
+            ["shared-video", "shared-still" if problem == "still_capture" else name],
+        )
+        split = split.add_column(
+            "video_id", ["" if problem == "recording" else "recording", ""]
+        )
+        sequence = "shared" if problem == "shared_sequence" else f"recording:{name}"
+        split = split.add_column(
+            "sequence_id", ["" if problem == "sequence" else sequence, ""]
+        )
+        frame = (
+            -1
+            if problem == "frame_index"
+            else (0 if problem == "overlap" else index * 100)
+        )
+        split = split.add_column("frame_index", [frame, -1])
+        sections[name] = split
+    if problem == "pixels":
+        path = tmp_path / "source"
+        (path / "validation-0.png").write_bytes((path / "train-0.png").read_bytes())
+    sections.save_to_disk(tmp_path / "sections")
+    destination = tmp_path / "snapshot"
+    if match:
+        with pytest.raises(ValueError, match=match):
+            prepare_dataset(
+                tmp_path / "sections", destination, "sections-v1", split_by="section"
+            )
+        assert not destination.exists()
+        return
+    prepare_dataset(
+        tmp_path / "sections", destination, "sections-v1", split_by="section"
+    )
+    prepared = BenchmarkDataset(destination)
+    assert prepared.manifest["split_grouping"] == "section"
+    assert prepared.manifest["evaluation_scope"] == "within_recording_sections"
+    for name in loaded:
+        samples = [s for s in prepared.manifest["samples"] if s["split"] == name]
+        assert [s["image_id"] for s in samples] == loaded[name]["image_id"]
+        assert len(prepared.split(name)["images"]) == len(loaded[name])
+        assert samples[0]["video_id"] == "recording"
+        assert samples[0]["sequence_id"] == f"recording:{name}"
+    # Merely having sequence metadata must not weaken the default policy.
+    with pytest.raises(ValueError, match="crosses"):
+        prepare_dataset(tmp_path / "sections", tmp_path / "strict", "strict-v1")
+
+
 def test_mask_holes_survive_evaluation_but_polygon_loss_is_explicit(
     tmp_path, source_dataset
 ):
