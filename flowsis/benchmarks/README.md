@@ -14,6 +14,20 @@ The installed `flowsis-benchmark` command accepts the same arguments as
 `python -m flowsis.benchmarks`. Separate model environments can exchange the prepared dataset and prediction
 artifacts; offline evaluation only needs the shared evaluation dependencies.
 
+The base `environment.yml` does not install the optional YOLO or D-FINE-seg
+packages. Pulling the repository also does not update an existing environment.
+To run both bitmap backends, activate the intended training environment and run
+from the repository root:
+
+```bash
+python -m pip install -e '.[benchmark,yolo,dfine-seg]'
+python -c 'import sys, ultralytics, dfine_seg; print(sys.executable); print("Both benchmark backends import successfully")'
+```
+
+Use that same interpreter for downloading weights and launching the GPU-sharing
+test. The temporary benchmark environment used during development is local to
+that machine and is not included in Git.
+
 ## Prepare the dataset once
 
 ```bash
