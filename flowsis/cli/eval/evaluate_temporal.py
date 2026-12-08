@@ -458,6 +458,8 @@ def main() -> None:
         action="store_true",
         help="Evaluate every interval frame, including singleton tails; clip-length 0 means full intervals.",
     )
+    parser.add_argument("--base-fallback", action="store_true")
+    parser.add_argument("--skip-initial-refinement", action="store_true")
     parser.add_argument("--identity-refinement", action="store_true")
     parser.add_argument("--max-videos", type=int)
     parser.add_argument("--max-frames-per-video", type=int)
@@ -516,7 +518,13 @@ def main() -> None:
             with torch.no_grad():
                 temporal.propagation_strength.zero_()
                 temporal.residual_strength.zero_()
-        runtime = FlowSISTemporal(base, flow, temporal)
+        options = {}
+        if args.base_fallback or args.skip_initial_refinement:
+            options = {
+                "base_fallback": args.base_fallback,
+                "skip_initial_refinement": args.skip_initial_refinement,
+            }
+        runtime = FlowSISTemporal(base, flow, temporal, **options)
     diagnostics: list[dict[str, object]] = []
     rows: list[FrameMetric] = []
     for spec in specs:
