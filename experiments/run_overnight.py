@@ -99,16 +99,26 @@ def data_smoke(dataset_path: Path, image_size: int, clip_length: int = 8) -> Non
                 stride_weights=(1,),
                 positive_indices=dataset.positive_indices,
                 sequence_ids=dataset.sequence_ids,
+                allow_short_clips=True,
             )
-            eligible = sampler.geometries[0][3]
-            for video, starts in sorted(eligible.items()):
-                sample = dataset[ClipSpec(video, starts[0], length, stride)]
-                if sample["frames"].shape != (length, 3, image_size, image_size):
-                    raise ValueError("Unexpected decoded clip shape.")
-                if not sample["mask_valid"].any():
-                    raise ValueError("Decoded clip has no supervised masks.")
+            videos = set()
+            for actual_length, actual_stride, _, eligible in sampler.geometries:
+                videos.update(eligible)
+                for video, starts in sorted(eligible.items()):
+                    sample = dataset[
+                        ClipSpec(video, starts[0], actual_length, actual_stride)
+                    ]
+                    if sample["frames"].shape != (
+                        actual_length,
+                        3,
+                        image_size,
+                        image_size,
+                    ):
+                        raise ValueError("Unexpected decoded clip shape.")
+                    if not sample["mask_valid"].any():
+                        raise ValueError("Decoded clip has no supervised masks.")
             print(
-                f"Loader OK: {split_name} length={length} stride={stride}, {len(eligible)} videos",
+                f"Loader OK: {split_name} preferred length={length} stride={stride}, {len(videos)} videos",
                 flush=True,
             )
 
@@ -563,9 +573,7 @@ def main() -> None:
             "--seed",
             args.seed,
         ]
-        val_videos = audit["splits"]["validation"]["temporal_videos"].get(
-            str(length), 0
-        )
+        val_videos = audit["splits"]["validation"]["temporal_videos"].get("2", 0)
         validation_batches = max(val_videos, min(40, args.temporal_batches))
         temporal_batches = max(args.temporal_batches, validation_batches)
         if temporal_enabled:

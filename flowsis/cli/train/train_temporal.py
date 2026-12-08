@@ -83,6 +83,7 @@ def build_loader(
         positive_indices=dataset.positive_indices,
         sequence_ids=dataset.sequence_ids,
         evaluation=not training,
+        allow_short_clips=True,
         seed=args.seed + (0 if training else 10_000),
     )
     return (
@@ -369,7 +370,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--validation-clip-length",
         type=int,
-        help="Fixed validation length independent of training maximum; defaults to maximum clip length.",
+        help="Preferred validation length; shorter runs use available consecutive frames (at least two). Defaults to maximum clip length.",
     )
     parser.add_argument("--strides", type=int, nargs="+", default=(1, 2, 3))
     parser.add_argument(

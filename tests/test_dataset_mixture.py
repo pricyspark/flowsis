@@ -144,6 +144,29 @@ def test_saved_png_clips_resolve_relative_assets_and_preserve_time(tmp_path):
     assert clip["frames"][2, 0].mean().item() == pytest.approx(100 / 255)
     assert collate_temporal_clips([clip])["timestamp_seconds"].shape == (1, 3)
 
+    # The training CLI must also accept runs below its default minimum length.
+    # Regression coverage prepared with Codex assistance.
+    from flowsis.cli.train.train_temporal import build_loader
+
+    args = SimpleNamespace(
+        image_size=8,
+        batch_size=2,
+        batches_per_epoch=2,
+        validation_batches=2,
+        min_clip_length=4,
+        max_clip_length=8,
+        strides=(1, 2, 3),
+        stride_weights=(0.7, 0.2, 0.1),
+        seed=42,
+        num_workers=0,
+        device="cpu",
+    )
+    for training in (True, False):
+        loader, _ = build_loader(split, args, training=training)
+        batch = next(iter(loader))
+        assert batch["frames"].shape == (2, 3, 3, 8, 8)
+        assert batch["frame_indices"].tolist() == [[0, 1, 2], [0, 1, 2]]
+
 
 def test_sampler_cannot_jump_boundaries_or_unaccepted_frames():
     sampler = DynamicClipBatchSampler(

@@ -147,8 +147,12 @@ def test_temporal_checkpoint_round_trip(tmp_path) -> None:
 
 
 @pytest.mark.parametrize("cache_flow", [False, True])
-def test_recurrent_objective_backpropagates_through_time(tmp_path, cache_flow) -> None:
-    batch_size, length, tracks, queries = 1, 3, 1, 2
+@pytest.mark.parametrize("length", [2, 3])
+def test_recurrent_objective_backpropagates_through_time(
+    tmp_path, cache_flow, length
+) -> None:
+    # Include the shortest temporal transition; coverage added with Codex assistance.
+    batch_size, tracks, queries = 1, 1, 2
     branch = TemporalRefinementBranch(
         channels=(8,), feature_channels=3, context_channels=4, hidden_channels=5
     )
@@ -198,4 +202,6 @@ def test_recurrent_objective_backpropagates_through_time(tmp_path, cache_flow) -
 
     assert torch.isfinite(result["loss"])
     assert branch.residual_head.weight.grad is not None
-    assert branch.hidden_candidate.weight.grad is not None
+    # A two-frame clip has one refinement step: its new hidden state is never
+    # consumed. Recurrent-state parameters need at least a second transition.
+    assert (branch.hidden_candidate.weight.grad is not None) == (length > 2)

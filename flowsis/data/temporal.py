@@ -50,6 +50,7 @@ class DynamicClipBatchSampler(Sampler[list[ClipSpec]]):
         positive_indices: Mapping[str, Sequence[int]] | None = None,
         sequence_ids: Mapping[str, Mapping[int, str]] | None = None,
         evaluation: bool = False,
+        allow_short_clips: bool = False,
         seed: int = 42,
     ) -> None:
         if batch_size <= 0 or batches_per_epoch <= 0:
@@ -88,6 +89,44 @@ class DynamicClipBatchSampler(Sampler[list[ClipSpec]]):
             for stride, weight in zip(self.strides, self.stride_weights, strict=True)
             if weight > 0 and (eligible := self._eligible(length, stride))
         ]
+        if allow_short_clips:
+            # Recover short runs without padding, repeating frames, or joining gaps.
+            fallback: dict[int, dict[str, list[int]]] = defaultdict(dict)
+            for video_id, indices in self.frame_indices.items():
+                runs: list[list[int]] = []
+                sequences = self.sequence_ids.get(video_id, {})
+                for index in sorted(indices):
+                    if (
+                        not runs
+                        or index != runs[-1][-1] + 1
+                        or sequences.get(index, video_id)
+                        != sequences.get(runs[-1][-1], video_id)
+                    ):
+                        runs.append([])
+                    runs[-1].append(index)
+                configured_starts = {
+                    start
+                    for _, _, _, eligible in self.geometries
+                    for start in eligible.get(video_id, [])
+                }
+                for run in runs:
+                    if len(run) < 2 or configured_starts.intersection(run):
+                        continue
+                    length = min(len(run), self.max_length)
+                    starts = [
+                        start
+                        for start in run[: len(run) - length + 1]
+                        if any(
+                            index in self.positive_indices.get(video_id, ())
+                            for index in range(start, start + length)
+                        )
+                    ]
+                    if starts:
+                        fallback[length].setdefault(video_id, []).extend(starts)
+            self.geometries.extend(
+                (length, 1, 1.0, eligible)
+                for length, eligible in sorted(fallback.items())
+            )
         if not self.geometries:
             raise ValueError(
                 "No video interval has enough reviewed frames and a visible mask for a configured clip."
@@ -127,19 +166,31 @@ class DynamicClipBatchSampler(Sampler[list[ClipSpec]]):
 
     def __iter__(self) -> Iterator[list[ClipSpec]]:
         generator = random.Random(self.seed + self.epoch)
+        video_ids = tuple(
+            sorted({v for *_, eligible in self.geometries for v in eligible})
+        )
         for batch_index in range(self.batches_per_epoch):
+            # Choose the original recording first so many short runs cannot give
+            # that recording extra weight or hide it from validation.
+            video_id = (
+                video_ids[batch_index % len(video_ids)]
+                if self.evaluation
+                else generator.choice(video_ids)
+            )
+            geometries = [item for item in self.geometries if video_id in item[3]]
             if self.evaluation:
-                length, stride, _weight, eligible = self.geometries[
-                    batch_index % len(self.geometries)
-                ]
-                video_ids = tuple(sorted(eligible))
+                visit = batch_index // len(video_ids)
+                length, stride, _weight, eligible = geometries[visit % len(geometries)]
                 video_position = batch_index % len(video_ids)
-                video_id = video_ids[video_position]
                 starts = eligible[video_id]
-                draws = (
-                    (self.batches_per_epoch - 1 - video_position) // len(video_ids) + 1
-                ) * self.batch_size
-                offset = (batch_index // len(video_ids)) * self.batch_size
+                visits = (self.batches_per_epoch - 1 - video_position) // len(
+                    video_ids
+                ) + 1
+                geometry_visits = (visits - 1 - visit % len(geometries)) // len(
+                    geometries
+                ) + 1
+                draws = geometry_visits * self.batch_size
+                offset = (visit // len(geometries)) * self.batch_size
                 yield [
                     ClipSpec(
                         video_id,
@@ -151,12 +202,11 @@ class DynamicClipBatchSampler(Sampler[list[ClipSpec]]):
                 ]
                 continue
             length, stride, _weight, eligible = generator.choices(
-                self.geometries, weights=[item[2] for item in self.geometries], k=1
+                geometries, weights=[item[2] for item in geometries], k=1
             )[0]
-            video_ids = tuple(eligible)
             yield [
                 ClipSpec(
-                    video_id=(video_id := generator.choice(video_ids)),
+                    video_id=video_id,
                     start=generator.choice(eligible[video_id]),
                     length=length,
                     stride=stride,

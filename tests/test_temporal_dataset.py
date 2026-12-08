@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from flowsis.data.masks import save_mask_bundle
@@ -97,3 +98,49 @@ def test_temporal_splits_keep_shared_sessions_and_tools_together() -> None:
     assignments = _split_videos(rows, validation_size=0.25, test_size=0.25, seed=2)
 
     assert assignments["a"] == assignments["b"]
+
+
+# Snippet-format regression coverage prepared with Codex assistance.
+@pytest.mark.parametrize("evaluation", [False, True])
+def test_short_runs_share_original_video_identity_without_crossing(evaluation):
+    indices = {"a": [0, 1, 2, 3, 4, 8], "b": list(range(20))}
+    sequences = {
+        "a": {0: "first", 1: "first", 2: "next", 3: "next", 4: "next", 8: "single"}
+    }
+    sampler = DynamicClipBatchSampler(
+        indices,
+        sequence_ids=sequences,
+        batch_size=2,
+        batches_per_epoch=200,
+        min_length=4,
+        max_length=8,
+        evaluation=evaluation,
+        allow_short_clips=True,
+    )
+    batches = list(sampler)
+    assert {
+        spec.length for batch in batches for spec in batch if spec.video_id == "a"
+    } == {2, 3}
+    for batch in batches:
+        assert len({(spec.length, spec.stride) for spec in batch}) == 1
+        for spec in batch:
+            assert set(spec.frame_indices) <= set(indices[spec.video_id])
+            if spec.video_id == "a":
+                assert len({sequences["a"][i] for i in spec.frame_indices}) == 1
+                assert 8 not in spec.frame_indices
+    if evaluation:
+        assert [batch[0].video_id for batch in batches[:4]] == ["a", "b", "a", "b"]
+        sampler.set_epoch(19)
+        assert list(sampler) == batches
+
+
+def test_short_fallback_requires_two_frames_and_mask_supervision():
+    for indices, positives in [([0], [0]), ([0, 1], []), ([0, 2], [0, 2])]:
+        with pytest.raises(ValueError, match="No video interval"):
+            DynamicClipBatchSampler(
+                {"v": indices},
+                positive_indices={"v": positives},
+                batch_size=1,
+                batches_per_epoch=1,
+                allow_short_clips=True,
+            )
