@@ -176,9 +176,11 @@ contain original/ground-truth/prediction panels using the validation-calibrated
 confidence threshold. Test evaluation remains untouched. This is a memorization
 diagnostic recipe, not a proposed full-benchmark training configuration.
 
-The GPU-sharing shell test is distributed separately from the committed code.
-After copying it to `experiments/test_gpu_colocation.sh`, test whether the medium
-YOLO and D-FINE-seg jobs can share one GPU by running
+The repository includes `experiments/test_gpu_colocation.sh`, an experimental
+development utility for hardware/model sizing, to test whether medium YOLO and
+D-FINE-seg jobs can share one GPU. It is separate from the final accuracy
+benchmark and can be removed when superseded; generated artifacts live under
+ignored `outputs/` directories. Run
 `bash experiments/test_gpu_colocation.sh DATASET YOLO_MEDIUM_WEIGHTS
 DFINE_MEDIUM_WEIGHTS GPU_INDEX` from the repository root in an environment with
 both backends installed. `DATASET` is the frozen benchmark snapshot. The weights
