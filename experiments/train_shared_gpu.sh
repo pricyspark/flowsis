@@ -9,7 +9,10 @@ dfine_weights=${3:?Provide dfine_seg_m_coco.pt}
 gpu=${4:-1}
 epochs=${5:-100}
 python_bin=${PYTHON_BIN:-python}
-output="$PWD/outputs/benchmarks/full-shared-$(date +%Y%m%d-%H%M%S)"
+# Reserve a unique directory before imports create Matplotlib/Ultralytics settings.
+mkdir -p "$PWD/outputs/benchmarks"
+output=$(mktemp -d "$PWD/outputs/benchmarks/full-shared-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+echo "Preparing full training run. Results: $output"
 export CUDA_VISIBLE_DEVICES="$gpu"
 export NO_ALBUMENTATIONS_UPDATE=1
 export MPLCONFIGDIR="$output/matplotlib"
@@ -45,7 +48,6 @@ state, info = load_and_describe(dfine)
 if info['model_name'] != 'm' or info['task'] != 'segment':
     raise ValueError('Expected medium D-FINE instance segmentation weights.')
 del state
-output.mkdir(parents=True, exist_ok=False)
 for backend, weights, name in (
     ('yolo', yolo, 'YOLO26m-seg'), ('dfine-seg', dfine, 'D-FINE-seg-M'),
 ):
