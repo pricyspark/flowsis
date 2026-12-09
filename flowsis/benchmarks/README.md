@@ -96,6 +96,31 @@ native exports, and prediction caches outside Git.
 
 ## Configure and train
 
+After a successful co-location test, train both medium models on the complete
+prepared snapshot using the tested 640-pixel, FP32, batch-one recipes:
+
+```bash
+bash experiments/train_shared_gpu.sh \
+  outputs/benchmarks/combined-sections-snapshot \
+  pretrained/yolo26m-seg.pt pretrained/dfine_seg_m_coco.pt 1 100
+```
+
+This Codex-assisted launcher uses physical GPU 1 for both independent processes;
+each sees only logical `cuda:0`. It starts from the original medium pretrained
+weights, creates fresh output directories, and retains the snapshot's original
+split assignments. Pass the full snapshot, not the subset created by the
+co-location test. The epoch target defaults to 100, with no wall-clock limit.
+The initial epoch horizon does not establish convergence.
+
+Both jobs train concurrently and select checkpoints using shared validation
+mask AP. After both training jobs finish, validation scoring and inference
+profiling run serially, without a competing training job. A failed job does not
+prevent the other job from finishing and being scored; the launcher returns a
+failure status if either training or scoring fails. Test is not evaluated.
+Results are under `outputs/benchmarks/full-shared-TIMESTAMP/{yolo,dfine-seg}`;
+watch `training/native.log`, `training/epochs.jsonl` and `summary.json` there.
+Use `nohup` or a persistent terminal session for long runs.
+
 For an initial timing and training-behavior check, run this pilot from the repository
 root in the FlowSIS environment (with the benchmark extra installed):
 
