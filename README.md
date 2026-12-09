@@ -19,6 +19,20 @@ backbone tap is validated against the 5.13 detector layouts.
 
 ## Train
 
+Train in this order: **detector → base instance segmentation → temporal
+refinement**. The base contains the detector plus the set-mask head and prompt
+bank. The temporal pipeline contains that complete base, a pretrained optical-flow
+model, and a recurrent refinement branch. A trained base checkpoint is loaded
+directly with `flowsis-train-temporal --base-model PATH_TO_BASE/best`; the base
+and flow model are frozen during initial temporal training.
+
+Use the [overnight workflow](docs/overnight_training.md) for dataset-aware
+orchestration. The [coarse-data commands](docs/combined_coarse_commands.md) and
+[combined-export analysis](docs/train_combined_sections.md) describe historical
+November 2026 snapshots. The [temporal smoke script](experiments/smoke_temporal.sh)
+also targets that older coarse export, including its four-video validation check;
+verify the documented dataset context before adapting those examples.
+
 Build the reviewed Arrow dataset, generate and review its three-prompt SigLIP2
 suite, and then train or select a detector checkpoint. Every detector class
 receives the same number of `[P,768]` prompt vectors.
@@ -136,6 +150,18 @@ refiner recurrently combines each current instance observation with flow-warped
 previous refined logits, hidden state, and shared stride-4 features. Runtime
 track selection remains a separate 30-frame policy and does not backpropagate
 into segmentation.
+
+The saved artifacts remain separate: a base checkpoint directory contains the
+detector files and `base.pt`, while `temporal-best.pt` contains only the temporal
+branch. Temporal inference therefore needs the matching base directory,
+`temporal-best.pt`, and the same pretrained flow model/checkpoint used in
+training. If temporal training uses `--finetune-mask-head`, pair its temporal
+checkpoint with the accompanying `base-best` directory. Dataset class names and
+their order must match the base checkpoint exactly.
+
+For data prepared in the neighboring `flowsis-data` repository, use its combined
+export for both base and temporal stages. See
+[shared dataset loading](docs/shared_dataset.md) for commands, sampling, and splits.
 
 The reviewed image/video annotation and training workflow is documented in
 [docs/annotation_and_temporal_training.md](docs/annotation_and_temporal_training.md).
