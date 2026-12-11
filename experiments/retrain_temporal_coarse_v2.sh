@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Recovery from the coarse-v2 preprocessing bug, prepared with Codex assistance.
+# Recovery from the coarse-v2 preprocessing bug.
 # Historical recovery recipe requiring the original coarse-v2 base and export.
 # See docs/overnight_training.md for new training runs.
 set -euo pipefail

@@ -1,4 +1,4 @@
-"""Overnight preflight invariants, checked with Codex assistance."""
+"""Overnight preflight invariants."""
 
 import json
 

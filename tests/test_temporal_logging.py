@@ -1,4 +1,4 @@
-"""Metric logging regression checks, prepared with Codex assistance."""
+"""Metric logging regression checks."""
 
 import warnings
 

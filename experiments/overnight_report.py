@@ -1,4 +1,4 @@
-"""Overnight results and model provenance, prepared with Codex assistance."""
+"""Overnight results and model provenance."""
 
 from __future__ import annotations
 
@@ -39,8 +39,6 @@ def write_report(output: Path, state: RunState) -> None:
     (output / "summary.json").write_text(json.dumps(state, indent=2) + "\n")
     lines = [
         "# Overnight training report",
-        "",
-        "Prepared with Codex assistance.",
         "",
         f"Status: **{state['status']}**",
         "",

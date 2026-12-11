@@ -6,7 +6,7 @@
 > examples. See [the current overnight workflow](overnight_training.md) for
 > dataset-aware orchestration.
 
-Prepared with Codex assistance on 2026-11-13. No training code changes are
+No training code changes are
 required for these runs. Run the blocks sequentially in one Bash shell. The
 inspected export has 11 classes and 2,235/370/363 train/validation/test rows.
 Use a new `FLOWSIS_RUN` for a new experiment series; do not reuse old outputs.

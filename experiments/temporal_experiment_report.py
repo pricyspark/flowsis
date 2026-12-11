@@ -1,4 +1,4 @@
-"""Controlled temporal experiment analysis, prepared with Codex assistance."""
+"""Controlled temporal experiment analysis."""
 
 from __future__ import annotations
 
@@ -130,8 +130,6 @@ def write_report(
             writer.writerows(records)
     lines = [
         "# Temporal experiment report",
-        "",
-        "Prepared with Codex assistance.",
         "",
         f"Status: **{status}**",
         "",

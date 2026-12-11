@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Full-dataset medium-model training, prepared with Codex assistance.
+# Full-dataset medium-model training.
 # Run from the repository root in the benchmark environment.
 set -euo pipefail
 

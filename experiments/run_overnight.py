@@ -1,4 +1,4 @@
-"""Train and evaluate base/temporal candidates, with Codex assistance.
+"""Train and evaluate base/temporal candidates.
 
 Run from the repository: python -m experiments.run_overnight --help
 A fresh export trains a fresh detector by default; existing runs are opt-in.

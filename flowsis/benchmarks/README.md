@@ -73,7 +73,6 @@ by video ID or video path are rejected. Still-image capture IDs remain disjoint,
 and duplicate image identities/pixels, invalid masks and unsupported ignored
 regions remain errors. The manifest records `split_grouping: section` and
 `evaluation_scope: within_recording_sections`. The session default is unchanged.
-This explicit import mode was implemented with Codex assistance.
 
 Use the resulting snapshot as the GPU-sharing script's first argument. The
 source export's referenced image/mask assets must exist locally; preparation
@@ -105,7 +104,7 @@ bash experiments/train_shared_gpu.sh \
   pretrained/yolo26m-seg.pt pretrained/dfine_seg_m_coco.pt 1 100
 ```
 
-This Codex-assisted launcher uses physical GPU 1 for both independent processes;
+This launcher uses physical GPU 1 for both independent processes;
 each sees only logical `cuda:0`. It starts from the original medium pretrained
 weights, creates fresh output directories, and retains the snapshot's original
 split assignments. Pass the full snapshot, not the subset created by the
@@ -160,7 +159,7 @@ timeout --signal=TERM --kill-after=30s 359m \
   --max-hours 5.8
 ```
 
-This Codex-assisted runner checks CUDA and dependencies, runs regression tests,
+This runner checks CUDA and dependencies, runs regression tests,
 verifies the snapshot hashes, and selects 16 training and 32 validation images
 covering represented classes and still/video sources. Original split membership
 is preserved. For YOLO26n-seg and D-FINE-seg nano, it downloads official initial
@@ -212,7 +211,7 @@ both backends installed. `DATASET` is the frozen benchmark snapshot. The weights
 must be local `yolo26m-seg.pt` and `dfine_seg_m_coco.pt` checkpoints. The GPU index
 defaults to 1; all training processes see only that GPU.
 
-This Codex-assisted diagnostic selects 128 training and 64 validation images,
+This diagnostic selects 128 training and 64 validation images,
 covering represented classes, still/video sources, large images and images with
 many instances. It runs three epochs per model alone, then both concurrently,
 at 640 pixels, batch size one, zero loader workers and the current FP32 pilot
@@ -262,8 +261,7 @@ YOLO and D-FINE-seg training decode the frozen RLE masks directly into independe
 instance bitmaps. There is no polygon round trip: holes, disconnected regions and
 overlapping instances are retained. Models, native losses and optimizer code are
 unchanged. Source masks are exact before spatial transforms; normal training
-resizing can still alter pixel geometry. This integration was implemented with
-Codex assistance.
+resizing can still alter pixel geometry.
 
 YOLO's bitmap recipe uses square letterboxing, nearest-neighbor mask resizing,
 horizontal flips (`fliplr`, default 0.5) and optional vertical flips (`flipud`).

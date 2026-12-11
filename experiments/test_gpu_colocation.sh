@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GPU sharing diagnostic prepared with Codex assistance. Run from the repo root.
+# GPU sharing diagnostic. Run from the repo root.
 # Experimental development utility for hardware/model sizing; not part of the
 # final accuracy benchmark. Generated artifacts stay under ignored outputs/.
 set -euo pipefail

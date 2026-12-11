@@ -1,4 +1,4 @@
-"""Paired model-generation benchmark, prepared with Codex assistance."""
+"""Paired model-generation benchmark."""
 
 from __future__ import annotations
 

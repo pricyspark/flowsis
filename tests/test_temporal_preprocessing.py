@@ -1,4 +1,4 @@
-"""Pixel-range/aliasing regressions, prepared with Codex assistance."""
+"""Pixel-range/aliasing regressions."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace

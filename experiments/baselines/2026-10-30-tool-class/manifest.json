@@ -1,6 +1,5 @@
 {
   "baseline_date": "2026-10-30",
-  "prepared_with": "Codex assistance",
   "new_training_or_inference_performed": false,
   "original_dataset_path": "/home/pricyspark/flowsis-data/data/segmentation-dataset",
   "frozen_dataset_path": "experiments/baselines/2026-10-30-tool-class/frozen_dataset",

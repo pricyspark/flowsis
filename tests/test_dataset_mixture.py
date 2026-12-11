@@ -145,7 +145,6 @@ def test_saved_png_clips_resolve_relative_assets_and_preserve_time(tmp_path):
     assert collate_temporal_clips([clip])["timestamp_seconds"].shape == (1, 3)
 
     # The training CLI must also accept runs below its default minimum length.
-    # Regression coverage prepared with Codex assistance.
     from flowsis.cli.train.train_temporal import build_loader
 
     args = SimpleNamespace(

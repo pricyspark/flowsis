@@ -1,4 +1,4 @@
-"""D-FINE-seg loaders for exact RLE masks, implemented with Codex assistance."""
+"""D-FINE-seg loaders for exact RLE masks."""
 
 from __future__ import annotations
 

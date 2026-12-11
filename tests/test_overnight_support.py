@@ -1,4 +1,4 @@
-"""Fresh-export guards and saved-model checks, with Codex assistance."""
+"""Fresh-export guards and saved-model checks."""
 
 import json
 

@@ -1,4 +1,4 @@
-"""Overnight orchestration safeguards, prepared with Codex assistance."""
+"""Overnight orchestration safeguards."""
 
 import json
 from pathlib import Path

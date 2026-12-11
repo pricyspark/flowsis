@@ -1,14 +1,13 @@
 # Train the nine-class FlowSIS base model
 
-Prepared with Codex assistance for the current sample-split dataset and the
-epoch-18 D-FINE Medium checkpoint. Commands run from `/home/pricyspark/flowsis`.
+This recipe uses the sample-split dataset and the epoch-18 D-FINE Medium
+checkpoint. Commands run from `/home/pricyspark/flowsis`.
 The prompt CLI was updated to respect exported category labels, including
 coarse labels, rather than require tool-name-plus-class labels. Its 11 tests
 passed. Dataset and detector class order were checked and match.
 
 This workflow trains instance segmentation, including the set-mask head and
 staged detector fine-tuning. Temporal refinement is a separate later workflow.
-No embedding generation, smoke training, or full training has been run by Codex.
 
 ## 1. Activate the existing environment and set paths
 

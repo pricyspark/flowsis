@@ -1,6 +1,6 @@
 # FlowSIS baseline: 2026-10-30
 
-Prepared with Codex assistance from saved training/evaluation artifacts and the current exported dataset. No new training or inference evaluation was performed. This is a development/validation baseline, not a final test-set or deployment-performance claim.
+This summary uses saved training/evaluation artifacts and the current exported dataset. No new training or inference evaluation was performed. This is a development/validation baseline, not a final test-set or deployment-performance claim.
 
 ## Checkpoints to retain
 
@@ -141,7 +141,7 @@ flowsis-evaluate-base \
 
 - `manifest.json`: recipes, selected-epoch metrics, standalone detector results, dataset counts, checkpoint hashes, input/source hashes and limitations.
 - `dataset_build_report.json`, `frozen_dataset/`, `external_assets.sha256.json`: build policy, exported rows/splits and fingerprints of all 1,484 referenced image/mask files.
-- `prompts/`: nine-class prompt JSON, Codex provenance and nine cached embedding tensors.
+- `prompts/`: nine-class prompt JSON, prompt provenance and nine cached embedding tensors.
 - `runs/`: saved run configurations, raw logs and normalized epoch metrics; the original base standalone validation JSON is included.
 - `source/`, `workspace_changes.patch`: selected current source files and tracked workspace changes. This is not a complete environment/repository archive; configuration records the package versions and Git commit with dirty state.
 

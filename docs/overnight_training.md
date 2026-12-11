@@ -1,6 +1,6 @@
 # General overnight baseline recipe
 
-Prepared with Codex assistance. Run from the FlowSIS repository with the training
+Run from the FlowSIS repository with the training
 environment active. The runner consumes a **finished export**; it does not rebuild
 or change the dataset. Old coarse-v2 notes are in
 [the historical run notes](overnight_coarse_v2_history.md).

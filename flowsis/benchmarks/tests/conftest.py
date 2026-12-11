@@ -109,7 +109,7 @@ def prepared(tmp_path: Path, source_dataset) -> BenchmarkDataset:
 
 @pytest.fixture
 def bitmap_prepared(tmp_path: Path, source_dataset) -> BenchmarkDataset:
-    """Topology and overlapping instance coverage, added with Codex assistance."""
+    """Topology and overlapping instance coverage."""
     source = source_dataset(tmp_path / "bitmap-source", complex_masks=True)
     destination = tmp_path / "bitmap-prepared"
     prepare_dataset(source, destination, "bitmap-fixture-v1")

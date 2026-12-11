@@ -1,4 +1,4 @@
-"""Bitmap training regression checks, added with Codex assistance."""
+"""Bitmap training regression checks."""
 
 from importlib.resources import files
 

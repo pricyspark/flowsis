@@ -1,4 +1,4 @@
-"""Dataset and artifact checks for the overnight recipe, with Codex assistance."""
+"""Dataset and artifact checks for the overnight recipe."""
 
 from __future__ import annotations
 

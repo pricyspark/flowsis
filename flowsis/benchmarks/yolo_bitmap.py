@@ -1,4 +1,4 @@
-"""Exact-mask Ultralytics training input, implemented with Codex assistance."""
+"""Exact-mask Ultralytics training input."""
 
 from __future__ import annotations
 

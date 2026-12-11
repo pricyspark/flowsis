@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Temporal training smoke test, prepared with Codex assistance.
+# Temporal training smoke test.
 # Historical coarse export: the checkpoint check expects four validation videos.
 # See docs/overnight_training.md for the current dataset-aware workflow.
 set -euo pipefail

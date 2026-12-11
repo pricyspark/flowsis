@@ -1,4 +1,4 @@
-"""Pilot orchestration regression checks, with Codex assistance."""
+"""Pilot orchestration regression checks."""
 
 import json
 from pathlib import Path

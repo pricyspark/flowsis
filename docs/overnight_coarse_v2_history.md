@@ -6,7 +6,7 @@
 
 # Overnight detector-to-base-to-temporal run
 
-Prepared with Codex assistance on 2026-11-13. This workflow preserves the current
+This workflow preserves the current
 detector result and its dataset split. It does not restart detector training.
 
 The completed `coarse-v2` run is reviewed in

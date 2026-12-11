@@ -100,7 +100,6 @@ def test_temporal_splits_keep_shared_sessions_and_tools_together() -> None:
     assert assignments["a"] == assignments["b"]
 
 
-# Snippet-format regression coverage prepared with Codex assistance.
 @pytest.mark.parametrize("evaluation", [False, True])
 def test_short_runs_share_original_video_identity_without_crossing(evaluation):
     indices = {"a": [0, 1, 2, 3, 4, 8], "b": list(range(20))}

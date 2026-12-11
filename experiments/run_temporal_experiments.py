@@ -1,4 +1,4 @@
-"""Controlled overnight temporal experiments, prepared with Codex assistance.
+"""Controlled overnight temporal experiments.
 
 Reuses a completed overnight run. Does not evaluate test data or alter checkpoints.
 """

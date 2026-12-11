@@ -1,4 +1,4 @@
-"""Controlled suite planning/resume guards, prepared with Codex assistance."""
+"""Controlled suite planning/resume guards."""
 
 import argparse
 import csv

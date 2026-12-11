@@ -1,4 +1,4 @@
-"""Bounded overnight bitmap-backend preflight, prepared with Codex assistance.
+"""Bounded overnight bitmap-backend preflight.
 
 Run under GNU timeout for a hard wall-clock cap. This is a diagnostic run, not
 the final benchmark or a test-set evaluation.
@@ -178,7 +178,7 @@ def score(
 
 
 def prediction_overlays(dataset, config: dict, split: str, output: Path) -> None:
-    """Save original/ground-truth/prediction panels, with Codex assistance."""
+    """Save original/ground-truth/prediction panels."""
     import numpy as np
     from PIL import Image, ImageDraw
     from flowsis.benchmarks.data import decode_mask

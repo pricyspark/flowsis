@@ -1,4 +1,4 @@
-"""Generation-comparison safeguards, prepared with Codex assistance."""
+"""Generation-comparison safeguards."""
 
 import hashlib
 

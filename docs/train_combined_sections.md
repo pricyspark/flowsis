@@ -5,7 +5,7 @@
 > fine-label taxonomy and split details below describe that historical snapshot.
 > Check a new export's build report before reusing these proposed experiments.
 
-Prepared with Codex assistance on 2026-11-13. Commands run from the FlowSIS
+Commands run from the FlowSIS
 repository in the `flowsis` environment. These are proposed experiments, not
 measured training results. Use a fresh output directory for every run.
 

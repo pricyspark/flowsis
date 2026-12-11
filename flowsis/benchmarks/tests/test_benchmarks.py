@@ -55,7 +55,7 @@ def test_snapshot_preserves_splits_empty_images_and_full_geometry(prepared):
 def test_capture_sample_ids_are_groups_not_frame_identities(
     tmp_path, source_dataset, problem, split_by
 ):
-    """Repeated capture IDs are valid within one split; added with Codex assistance."""
+    """Repeated capture IDs are valid within one split."""
     from datasets import DatasetDict, load_from_disk
 
     source = source_dataset(tmp_path / "source")
@@ -103,7 +103,7 @@ def test_capture_sample_ids_are_groups_not_frame_identities(
 def test_saved_snippets_preserve_recording_identity(
     tmp_path, source_dataset, cross_split, split_by
 ):
-    """Exercise the multi-run export contract, with Codex assistance."""
+    """Exercise the multi-run export contract."""
     from datasets import DatasetDict, load_from_disk
 
     source = source_dataset(tmp_path / "source")
@@ -157,7 +157,7 @@ def test_prepare_rejects_leakage_and_ignored_regions(
 def test_sample_split_allows_shared_sessions_but_keeps_capture_groups(
     tmp_path, source_dataset
 ):
-    """Sample holdouts may share sessions; regression added with Codex assistance."""
+    """Sample holdouts may share sessions."""
     source = source_dataset(tmp_path / "source", leak=True)
     prepare_dataset(source, tmp_path / "prepared", "sample-v1", split_by="sample")
     prepared = BenchmarkDataset(tmp_path / "prepared")
@@ -183,7 +183,7 @@ def test_sample_split_allows_shared_sessions_but_keeps_capture_groups(
 def test_section_import_preserves_assignments_and_checks_boundaries(
     tmp_path, source_dataset, problem, match
 ):
-    """Explicit section import safeguards, added with Codex assistance."""
+    """Explicit section import safeguards."""
     from datasets import DatasetDict, load_from_disk
 
     source = source_dataset(tmp_path / "source", leak=True)

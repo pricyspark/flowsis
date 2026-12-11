@@ -1,4 +1,4 @@
-"""Time a small validation-only benchmark pilot, with Codex assistance."""
+"""Time a small validation-only benchmark pilot."""
 
 from __future__ import annotations
 

@@ -1,7 +1,6 @@
 # Overnight temporal verification suite
 
-Prepared with Codex assistance. Reuses `outputs/overnight/dev-v4` and its frozen
-base/refiner pair. It evaluates **validation only**; no source checkpoint is
+The suite reuses `outputs/overnight/dev-v4` and its frozen base/refiner pair. It evaluates **validation only**; no source checkpoint is
 modified and no detector or base retraining is performed.
 
 ## Launch

@@ -264,7 +264,7 @@ def test_rf_detr_training_and_adapter(tmp_path, prepared):
 
 
 def test_dfine_bitmap_training_and_checkpoint_reload(tmp_path, bitmap_prepared):
-    """Exercise native loss, exact-mask loading and selection, with Codex assistance."""
+    """Exercise native loss, exact-mask loading and selection."""
     pytest.importorskip("dfine_seg")
     from dfine_seg.model.dfine import build_model
     from dfine_seg.model.utils import save_checkpoint

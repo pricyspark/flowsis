@@ -1,4 +1,4 @@
-"""Shared-GPU shell orchestration checks, prepared with Codex assistance."""
+"""Shared-GPU shell orchestration checks."""
 
 import json
 import os
