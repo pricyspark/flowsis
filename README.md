@@ -132,6 +132,11 @@ flowsis-ablate-base \
   --dataset-path data/segmentation-dataset \
   --split test
 
+flowsis-live-temporal \
+  --base-model outputs/base/best \
+  --temporal-model outputs/temporal/temporal-best.pt \
+  --video-source data/videos/20260901_191034.mp4
+
 flowsis-live-base \
   --model-path outputs/base/best \
   --video-source data/videos/20260901_191034.mp4
@@ -140,6 +145,13 @@ flowsis-profile-base \
   --model-path outputs/base/best \
   --video-source data/videos/20260901_191034.mp4
 ```
+
+`flowsis-live-temporal` shows the runtime's selected mask. By default it uses
+refined fallback at startup and when the selected track misses the current
+detection. Add `--show-all-tracks` to also view other tracks with a current
+observation. Both live commands accept `--overlay-style vivid-fill` and
+`--output-path`. Use `--no-display --output-path VIDEO.mp4` for a headless export
+or press `r` in the live window to toggle recording.
 
 Evaluation reports class-aware matched and oracle-query mask quality, union
 metrics, boundary F1, box/mask AP50, precision/recall, empty-frame false

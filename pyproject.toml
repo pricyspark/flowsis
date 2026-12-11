@@ -22,6 +22,7 @@ include = ["flowsis*"]
 flowsis-benchmark = "flowsis.benchmarks.__main__:main"
 flowsis-live-detector = "flowsis.cli.deploy.live_detector:main"
 flowsis-live-base = "flowsis.cli.deploy.live_base:main"
+flowsis-live-temporal = "flowsis.cli.deploy.live_temporal:main"
 flowsis-evaluate-detector = "flowsis.cli.eval.evaluate_detector:main"
 flowsis-evaluate-base = "flowsis.cli.eval.evaluate_base:main"
 flowsis-evaluate-temporal = "flowsis.cli.eval.evaluate_temporal:main"
