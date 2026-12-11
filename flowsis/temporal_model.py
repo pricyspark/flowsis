@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Literal
 
 import numpy as np
 import torch
@@ -26,6 +27,11 @@ class TemporalFramePrediction:
     selected: SelectionResult | None
     tracks: tuple[Track, ...]
     used_base_fallback: bool = False
+    history_reliability_by_track: dict[int, float] = field(default_factory=dict)
+    base_fallback_reason: str | None = None
+    candidate_logits_by_track: dict[int, torch.Tensor] = field(default_factory=dict)
+    warped_logits_by_track: dict[int, torch.Tensor] = field(default_factory=dict)
+    fallback_mask_source: Literal["base", "refined"] | None = None
 
     @property
     def selected_mask(self) -> torch.Tensor | None:
@@ -38,6 +44,7 @@ class TemporalFramePrediction:
 class _RecurrentTrackState:
     logits: torch.Tensor
     hidden: torch.Tensor
+    observation_age: int
 
 
 class FlowSISTemporal:
@@ -52,6 +59,8 @@ class FlowSISTemporal:
         tracker: SelectionTracker | None = None,
         selector: TrackSelector | None = None,
         base_fallback: bool = False,
+        stale_base_fallback: bool = False,
+        fallback_mask: Literal["base", "refined"] = "base",
         skip_initial_refinement: bool = False,
     ) -> None:
         if temporal.feature_channels != base.head.mask_dim:
@@ -64,6 +73,8 @@ class FlowSISTemporal:
         self.tracker = tracker or SelectionTracker()
         self.selector = selector or TrackSelector()
         self.base_fallback = base_fallback
+        self.stale_base_fallback = stale_base_fallback
+        self.fallback_mask = fallback_mask
         self.skip_initial_refinement = skip_initial_refinement
         self.previous_frame: torch.Tensor | None = None
         self.previous_features: torch.Tensor | None = None
@@ -81,7 +92,9 @@ class FlowSISTemporal:
         self.selector.reset()
 
     @torch.inference_mode()
-    def infer_frame(self, bgr_frame: NDArray[np.uint8]) -> TemporalFramePrediction:
+    def infer_frame(
+        self, bgr_frame: NDArray[np.uint8], *, capture_candidates: bool = False
+    ) -> TemporalFramePrediction:
         if bgr_frame.ndim != 3 or bgr_frame.shape[2] != 3:
             raise ValueError(f"Expected an HWC BGR frame, got {bgr_frame.shape}.")
         rgb = np.ascontiguousarray(bgr_frame[..., ::-1])
@@ -147,6 +160,8 @@ class FlowSISTemporal:
         }
         logits_by_track: dict[int, torch.Tensor] = {}
         masks_by_track: dict[int, torch.Tensor] = {}
+        warped_logits_by_track: dict[int, torch.Tensor] = {}
+        reliability_by_track: dict[int, torch.Tensor] = {}
         zero_flow = frame.new_zeros((1, 2, *frame.shape[-2:]))
         for track in tracks:
             observed = track.misses == 0 and track.last_detection_index is not None
@@ -157,6 +172,7 @@ class FlowSISTemporal:
                 else output.mask_logits.new_zeros((1, 1, height, width))
             )
             previous = self.states.get(track.track_id)
+            history_age = previous.observation_age + 1 if previous is not None else 1
             has_history = (
                 previous is not None
                 and self.previous_frame is not None
@@ -196,14 +212,35 @@ class FlowSISTemporal:
                     previous_features=previous_features,
                     previous_hidden=previous_hidden,
                     observation_valid=current_logits.new_tensor([float(observed)]),
-                    observation_score=current_logits.new_tensor([track.score]),
+                    observation_score=current_logits.new_tensor(
+                        [
+                            (
+                                0.0
+                                if not observed
+                                and getattr(
+                                    self.temporal, "runtime_observation_scores", False
+                                )
+                                else track.score
+                            )
+                        ]
+                    ),
                     class_agreement=current_logits.new_tensor([track.class_stability]),
+                    history_age=current_logits.new_tensor([history_age]),
                 )
                 assert refined.hidden_state is not None
                 final_logits = refined.final_logits
                 hidden = refined.hidden_state
+                if capture_candidates and has_history:
+                    warped_logits_by_track[track.track_id] = (
+                        refined.propagated_logits.masked_fill(
+                            ~refined.warp_validity.bool(), -20.0
+                        )[0, 0]
+                    )
+                reliability = getattr(refined, "history_reliability", None)
+                if reliability is not None:
+                    reliability_by_track[track.track_id] = reliability.reshape(())
             self.states[track.track_id] = _RecurrentTrackState(
-                final_logits.detach(), hidden.detach()
+                final_logits.detach(), hidden.detach(), 0 if observed else history_age
             )
             logits = F.interpolate(
                 final_logits,
@@ -218,8 +255,26 @@ class FlowSISTemporal:
         self.previous_frame = frame
         self.previous_features = output.pixel_features
         selected = self.selector.select(tracks)
+        candidate_logits_by_track = logits_by_track.copy() if capture_candidates else {}
+        selected_track = next(
+            (
+                t
+                for t in tracks
+                if selected is not None and t.track_id == selected.track_id
+            ),
+            None,
+        )
+        fallback_reason = None
+        if selected is None and self.base_fallback:
+            fallback_reason = "no_selection"
+        elif (
+            self.stale_base_fallback
+            and selected_track is not None
+            and selected_track.misses
+        ):
+            fallback_reason = "stale_selection"
         used_fallback = False
-        if selected is None and self.base_fallback and accepted.numel():
+        if fallback_reason and accepted.numel():
             order = torch.argsort(scores[0, accepted], descending=True)
             query = int(accepted[order[0]])
             track = next(
@@ -231,32 +286,56 @@ class FlowSISTemporal:
                 None,
             )
             if track is not None:
-                # Return the strongest raw base mask without confirming/promoting
-                # the tentative track or changing the selector's internal state.
-                logits = F.interpolate(
-                    output.mask_logits[:, query : query + 1],
-                    size=bgr_frame.shape[:2],
-                    mode="bilinear",
-                    align_corners=False,
-                )[0, 0]
-                logits_by_track[track.track_id] = logits
-                masks_by_track[track.track_id] = (
-                    logits.sigmoid() >= self.base.mask_threshold
-                )
+                # Choose an output after the tracker, selector, and recurrent
+                # state have already advanced for this frame.
+                if self.fallback_mask == "base":
+                    logits = F.interpolate(
+                        output.mask_logits[:, query : query + 1],
+                        size=bgr_frame.shape[:2],
+                        mode="bilinear",
+                        align_corners=False,
+                    )[0, 0]
+                    logits_by_track[track.track_id] = logits
+                    masks_by_track[track.track_id] = (
+                        logits.sigmoid() >= self.base.mask_threshold
+                    )
                 selected = SelectionResult(
                     index=query,
                     box=track.box,
                     score=float(scores[0, query]),
-                    label=int(labels[0, query]),
+                    label=(
+                        track.label
+                        if self.fallback_mask == "refined"
+                        else int(labels[0, query])
+                    ),
                     selection_score=float(scores[0, query]),
                     track_length=track.age,
                     matched_frames=track.hits,
-                    score_breakdown={"provisional_base": 1.0},
+                    score_breakdown={f"provisional_{self.fallback_mask}": 1.0},
                     track_id=track.track_id,
                 )
                 used_fallback = True
         return TemporalFramePrediction(
-            logits_by_track, masks_by_track, selected, tuple(tracks), used_fallback
+            logits_by_track,
+            masks_by_track,
+            selected,
+            tuple(tracks),
+            used_fallback,
+            (
+                dict(
+                    zip(
+                        reliability_by_track,
+                        torch.stack(tuple(reliability_by_track.values())).tolist(),
+                        strict=True,
+                    )
+                )
+                if reliability_by_track
+                else {}
+            ),
+            fallback_reason if used_fallback else None,
+            candidate_logits_by_track,
+            warped_logits_by_track,
+            fallback_mask_source=self.fallback_mask if used_fallback else None,
         )
 
 

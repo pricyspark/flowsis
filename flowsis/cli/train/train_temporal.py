@@ -139,6 +139,8 @@ def select_training_observations(
     labels: torch.Tensor,
     boxes: torch.Tensor,
     base_valid: torch.Tensor,
+    *,
+    runtime_scores: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Oracle-match valid observations without teaching the runtime selector."""
     batch_size, length, track_count = labels.shape
@@ -170,8 +172,49 @@ def select_training_observations(
             ]
             probabilities = output.class_weights[batch_index, timestamp, queries]
             class_probabilities[batch_index, timestamp, target_indices] = probabilities
-            scores[batch_index, timestamp, target_indices] = probabilities.amax(dim=-1)
+            scores[batch_index, timestamp, target_indices] = (
+                output.detector.query_logits[batch_index, timestamp, queries]
+                .sigmoid()
+                .amax(dim=-1)
+                if runtime_scores
+                else probabilities.amax(dim=-1)
+            )
     return logits, scores, class_probabilities, observed
+
+
+def _observation_corruption(
+    labels: torch.Tensor,
+    boxes: torch.Tensor,
+    observed: torch.Tensor,
+    eligible: torch.Tensor,
+    *,
+    drop_probability: float,
+    swap_probability: float,
+    rng: torch.Generator,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sample two-frame detection gaps and donors for same-class query swaps."""
+
+    def draw() -> torch.Tensor:
+        return torch.rand(observed.shape, generator=rng).to(observed.device)
+
+    eligible = eligible & observed
+    eligible[:, 0] = False  # Keep the initial state seeded from the actual observation.
+    starts = (draw() < drop_probability) & eligible
+    dropped = starts.clone()
+    dropped[:, 1:] |= starts[:, :-1] & eligible[:, 1:]
+    observed = observed & ~dropped
+    if not swap_probability:
+        return observed, torch.zeros_like(observed), torch.zeros_like(labels)
+    swaps = (draw() < swap_probability) & eligible & observed
+    # Prefer the nearest visible same-class donor. If a clip has no donor,
+    # leave the original observation in place and record no realized swap.
+    centers = (boxes[..., :2] + boxes[..., 2:]) * 0.5
+    distances = (centers[..., :, None, :] - centers[..., None, :, :]).square().sum(-1)
+    same_class = labels[..., :, None] == labels[..., None, :]
+    distinct = ~torch.eye(labels.shape[-1], device=labels.device, dtype=torch.bool)
+    candidates = same_class & distinct & observed[..., None, :] & eligible[..., None, :]
+    donors = distances.masked_fill(~candidates, torch.inf).argmin(-1)
+    return observed, swaps & candidates.any(-1), donors
 
 
 def temporal_objective(
@@ -184,6 +227,10 @@ def temporal_objective(
     visibility_weight: float,
     preferred_track_weight: float,
     use_annotation_confidence: bool,
+    drop_probability: float = 0.0,
+    swap_probability: float = 0.0,
+    warp_probability: float = 0.0,
+    corruption_rng: torch.Generator | None = None,
 ) -> dict[str, torch.Tensor]:
     labels = batch["labels"].to(frames.device)
     boxes = batch["boxes"].to(frames.device)
@@ -196,9 +243,39 @@ def temporal_objective(
     ignore = batch["ignore"].to(frames.device)
     frame_delta = batch["frame_delta"].to(frames.device)
     base_logits, scores, class_probabilities, observed = select_training_observations(
-        base_output, labels, boxes, base_valid
+        base_output,
+        labels,
+        boxes,
+        base_valid,
+        runtime_scores=temporal.runtime_observation_scores,
     )
     batch_size, length, track_count = labels.shape
+    original_observed = observed
+    swap_count = frames.new_zeros(())
+    warp_count = frames.new_zeros(())
+    if drop_probability or swap_probability:
+        assert corruption_rng is not None
+        observed, swaps, donors = _observation_corruption(
+            labels,
+            boxes,
+            observed,
+            mask_valid & visible,
+            drop_probability=drop_probability,
+            swap_probability=swap_probability,
+            rng=corruption_rng,
+        )
+        if swap_probability:
+            batch_ids, time_ids, track_ids = swaps.nonzero(as_tuple=True)
+            if track_ids.numel():
+                sources = batch_ids, time_ids, donors[batch_ids, time_ids, track_ids]
+                targets_ids = batch_ids, time_ids, track_ids
+                donor_logits = base_logits[sources]
+                base_logits = base_logits.clone()
+                base_logits[targets_ids] = donor_logits
+                scores[targets_ids] = scores[sources]
+                class_probabilities[targets_ids] = class_probabilities[sources]
+        scores = scores.masked_fill(~observed, 0.0)
+        swap_count = swaps.sum()
     output_size = base_logits.shape[-2:]
     targets = F.interpolate(
         target_masks.flatten(0, 2)[:, None], size=output_size, mode="nearest"
@@ -211,14 +288,29 @@ def temporal_objective(
         (batch_size, track_count, temporal.hidden_channels, *output_size)
     )
     previous_classes = class_probabilities[:, 0]
+    observation_age = frames.new_zeros((batch_size, track_count))
+    reliability: list[torch.Tensor] = []
     mask_logits: list[torch.Tensor] = []
     visibility_logits: list[torch.Tensor] = []
     for timestamp in range(1, length):
         with torch.no_grad():
             flow = flow_estimator(frames[:, timestamp], frames[:, timestamp - 1])
-        instance_flow = resize_flow(flow, output_size)[:, None].expand(
-            -1, track_count, -1, -1, -1
-        )
+        flow = resize_flow(flow, output_size)
+        if warp_probability:
+            assert corruption_rng is not None
+            corrupted = (
+                torch.rand(batch_size, generator=corruption_rng) < warp_probability
+            ).to(frames.device)
+            shift = torch.randn(batch_size, 2, generator=corruption_rng).to(
+                frames.device
+            )
+            scale = flow.new_tensor((output_size[1], output_size[0])) * 0.05
+            flow = (
+                flow
+                + (shift * scale * corrupted[:, None]).to(flow.dtype)[..., None, None]
+            )
+            warp_count = warp_count + corrupted.sum()
+        instance_flow = flow[:, None].expand(-1, track_count, -1, -1, -1)
         current_classes = class_probabilities[:, timestamp]
         agreement = 1.0 - 0.5 * (current_classes - previous_classes).abs().sum(-1)
         agreement = torch.where(
@@ -226,6 +318,7 @@ def temporal_objective(
         )
         current_features = base_output.pixel_features[:, timestamp]
         previous_features = base_output.pixel_features[:, timestamp - 1]
+        observation_age = observation_age + frame_delta[:, timestamp, None]
         result = temporal(
             frames[:, timestamp, None]
             .expand(-1, track_count, -1, -1, -1)
@@ -250,7 +343,13 @@ def temporal_objective(
             .flatten()[:, None]
             .expand(-1, track_count)
             .flatten(),
+            history_age=observation_age.flatten(),
         )
+        observation_age = torch.where(observed[:, timestamp], 0.0, observation_age)
+        if result.history_reliability is not None:
+            reliability.append(
+                result.history_reliability.reshape(batch_size, track_count)
+            )
         previous_logits = result.final_logits.unflatten(0, (batch_size, track_count))
         assert result.hidden_state is not None and result.visibility_logits is not None
         previous_hidden = result.hidden_state.unflatten(0, (batch_size, track_count))
@@ -306,6 +405,19 @@ def temporal_objective(
     return {
         "loss": mask_result["loss"] + visibility_weight * visibility_loss,
         "mask_loss": mask_result["loss"].detach(),
+        "dropped_observations": (original_observed & ~observed).sum(),
+        "swapped_observations": swap_count,
+        "corrupted_warps": warp_count,
+        **(
+            {
+                "history_reliability": torch.stack(reliability, dim=1)[
+                    valid_masks
+                ].sum()
+                / valid_masks.sum().clamp_min(1)
+            }
+            if reliability
+            else {}
+        ),
         "visibility_loss": visibility_loss.detach(),
         "bce": mask_result["bce"],
         "dice_loss": mask_result["dice_loss"],
@@ -383,6 +495,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--visibility-loss-weight", type=float, default=0.1)
     parser.add_argument("--preferred-track-weight", type=float, default=1.0)
     parser.add_argument("--ignore-annotation-confidence", action="store_true")
+    parser.add_argument("--history-gate", action="store_true")
+    parser.add_argument("--runtime-observation-scores", action="store_true")
+    parser.add_argument("--observation-drop-probability", type=float, default=0.0)
+    parser.add_argument("--observation-swap-probability", type=float, default=0.0)
+    parser.add_argument("--warp-corruption-probability", type=float, default=0.0)
+    parser.add_argument("--stress-validation", action="store_true")
     parser.add_argument("--flow-model", default="raft_small")
     parser.add_argument("--flow-checkpoint")
     parser.add_argument("--finetune-mask-head", action="store_true")
@@ -395,6 +513,13 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.validation_clip_length is not None and args.validation_clip_length < 2:
         parser.error("--validation-clip-length must be at least 2.")
+    for probability in (
+        args.observation_drop_probability,
+        args.observation_swap_probability,
+        args.warp_corruption_probability,
+    ):
+        if not 0.0 <= probability <= 1.0:
+            parser.error("Corruption probabilities must be between 0 and 1.")
     return args
 
 
@@ -443,8 +568,17 @@ def main() -> None:
     with torch.no_grad():
         sample_output = _base_sequence(base, frames, train_head=False)
     temporal = TemporalRefinementBranch(
-        feature_channels=sample_output.pixel_features.shape[2]
+        feature_channels=sample_output.pixel_features.shape[2],
+        use_history_gate=args.history_gate,
+        runtime_observation_scores=args.runtime_observation_scores,
     ).to(device)
+    corruption = dict(
+        drop_probability=args.observation_drop_probability,
+        swap_probability=args.observation_swap_probability,
+        warp_probability=args.warp_corruption_probability,
+    )
+    train_corruption_rng = torch.Generator().manual_seed(args.seed + 1)
+    stress_rng = torch.Generator()
     temporal_parameters = list(temporal.parameters())
     groups = [{"params": temporal_parameters, "lr": args.learning_rate}]
     trainable_parameters = list(temporal_parameters)
@@ -483,6 +617,8 @@ def main() -> None:
                     visibility_weight=args.visibility_loss_weight,
                     preferred_track_weight=args.preferred_track_weight,
                     use_annotation_confidence=not args.ignore_annotation_confidence,
+                    corruption_rng=train_corruption_rng,
+                    **corruption,
                 )
                 loss = result["loss"]
                 if replay is not None:
@@ -519,6 +655,8 @@ def main() -> None:
         validation_sampler.set_epoch(0)
         temporal.eval()
         validation_metrics = []
+        stress_metrics = []
+        stress_rng.manual_seed(args.seed + 2)
         per_video_metrics = defaultdict(list)
         with torch.no_grad():
             for batch in validation_loader:
@@ -539,17 +677,35 @@ def main() -> None:
                     validation_metrics.append(metric_values)
                     # Evaluation batches contain clips from one video.
                     per_video_metrics[batch["video_id"][0]].append(metric_values)
+                    if args.stress_validation:
+                        stress = temporal_objective(
+                            temporal,
+                            flow,
+                            frames,
+                            output,
+                            batch,
+                            visibility_weight=args.visibility_loss_weight,
+                            preferred_track_weight=1.0,
+                            use_annotation_confidence=True,
+                            corruption_rng=stress_rng,
+                            **corruption,
+                        )
+                        stress_metrics.append(_metric_values(stress))
         train_mean = _mean(train_metrics)
         validation_mean = _mean(validation_metrics)
         per_video_mean = {
             video_id: _mean(values) for video_id, values in per_video_metrics.items()
         }
+        stress_summary = (
+            {"stress_validation": _mean(stress_metrics)} if stress_metrics else {}
+        )
         print(
             {
                 "epoch": epoch + 1,
                 "train": train_mean,
                 "validation": validation_mean,
                 "validation_per_video": per_video_mean,
+                **stress_summary,
             }
         )
         checkpoint = {
@@ -563,10 +719,15 @@ def main() -> None:
                 "context_channels": temporal.context_channels,
                 "hidden_channels": temporal.hidden_channels,
                 "residual_limit": temporal.residual_limit,
+                "use_history_gate": args.history_gate,
+                "runtime_observation_scores": args.runtime_observation_scores,
             },
             "epoch": epoch + 1,
             "validation": validation_mean,
             "validation_per_video": per_video_mean,
+            "observation_corruption": corruption,
+            "seed": args.seed,
+            **stress_summary,
         }
         atomic_torch_save(checkpoint, args.output_dir / TEMPORAL_CHECKPOINT_FILE)
         if validation_mean.get("loss", math.inf) < best:

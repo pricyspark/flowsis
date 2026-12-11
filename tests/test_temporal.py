@@ -2,7 +2,7 @@ import pytest
 import torch
 from types import SimpleNamespace
 
-from flowsis.cli.train.train_temporal import temporal_objective
+from flowsis.cli.train.train_temporal import _observation_corruption, temporal_objective
 from flowsis.data.flow_cache import FrozenFlowCache
 from flowsis.temporal import (
     TemporalRefinementBranch,
@@ -130,9 +130,15 @@ def test_temporal_branch_rejects_incompatible_shapes() -> None:
         )
 
 
-def test_temporal_checkpoint_round_trip(tmp_path) -> None:
+@pytest.mark.parametrize("gated", [False, True])
+def test_temporal_checkpoint_round_trip(tmp_path, gated) -> None:
     branch = TemporalRefinementBranch(
-        channels=(8,), feature_channels=6, context_channels=4, hidden_channels=5
+        channels=(8,),
+        feature_channels=6,
+        context_channels=4,
+        hidden_channels=5,
+        use_history_gate=gated,
+        runtime_observation_scores=gated,
     )
     path = save_temporal_checkpoint(branch, tmp_path)
 
@@ -140,21 +146,89 @@ def test_temporal_checkpoint_round_trip(tmp_path) -> None:
 
     assert loaded.channels == (8,)
     assert loaded.feature_channels == 6
+    assert (loaded.history_gate is not None) == gated
+    assert loaded.runtime_observation_scores == gated
     for expected, actual in zip(
         branch.state_dict().values(), loaded.state_dict().values(), strict=True
     ):
         torch.testing.assert_close(actual, expected)
 
 
+def test_scalar_gate_attenuates_history_and_learns_from_mask_loss() -> None:
+    torch.manual_seed(3)
+    baseline = TemporalRefinementBranch(channels=(8,))
+    after_baseline = torch.rand(1)
+    torch.manual_seed(3)
+    branch = TemporalRefinementBranch(channels=(8,), use_history_gate=True)
+    torch.testing.assert_close(torch.rand(1), after_baseline)
+    for name, parameter in baseline.state_dict().items():
+        torch.testing.assert_close(branch.state_dict()[name], parameter)
+    frame = torch.zeros(2, 3, 8, 8)
+    logits = torch.zeros(2, 1, 8, 8)
+    flow = torch.zeros(2, 2, 8, 8)
+    flow[1].fill_(100)
+    with torch.no_grad():
+        branch.propagation_strength.fill_(1.0)
+    active = branch(frame, frame, logits, logits + 2, flow)
+    branch.bypass_history_gate = True
+    bypassed = branch(frame, frame, logits, logits + 2, flow)
+    assert (active.final_logits[0] > 0).all()
+    assert (active.final_logits[0] < bypassed.final_logits[0]).all()
+    torch.testing.assert_close(active.final_logits[1], logits[1])
+    active.final_logits.mean().backward()
+    assert branch.history_gate is not None
+    assert any(
+        p.grad is not None and p.grad.abs().sum() > 0
+        for p in branch.history_gate.parameters()
+    )
+
+
+def test_observation_corruption_preserves_seed_and_only_swaps_same_class() -> None:
+    labels = torch.tensor([[[0, 0, 1]] * 5])
+    observed = torch.ones_like(labels, dtype=torch.bool)
+    boxes = torch.zeros((*labels.shape, 4))
+    eligible = observed.clone()
+    eligible[0, 2, 1] = False
+    kept, swaps, donors = _observation_corruption(
+        labels,
+        boxes,
+        observed,
+        eligible,
+        drop_probability=0.0,
+        swap_probability=1.0,
+        rng=torch.Generator().manual_seed(4),
+    )
+    assert kept.all() and not swaps[:, 0].any() and not swaps[:, 2].any()
+    assert not swaps[..., 2].any()
+    assert donors[0, 1, :2].tolist() == [1, 0]
+    kept, swaps, _ = _observation_corruption(
+        labels,
+        boxes,
+        observed,
+        eligible,
+        drop_probability=1.0,
+        swap_probability=1.0,
+        rng=torch.Generator().manual_seed(4),
+    )
+    assert kept[:, 0].all() and not (kept[:, 1:] & eligible[:, 1:]).any()
+    assert kept[0, 2, 1] and not swaps.any() and observed.all()
+
+
 @pytest.mark.parametrize("cache_flow", [False, True])
 @pytest.mark.parametrize("length", [2, 3])
+@pytest.mark.parametrize("corrupt", [False, True])
 def test_recurrent_objective_backpropagates_through_time(
-    tmp_path, cache_flow, length
+    tmp_path, cache_flow, length, corrupt
 ) -> None:
-    # Include the shortest temporal transition; coverage added with Codex assistance.
+    # Include the shortest temporal transition.
     batch_size, tracks, queries = 1, 1, 2
     branch = TemporalRefinementBranch(
-        channels=(8,), feature_channels=3, context_channels=4, hidden_channels=5
+        channels=(8,),
+        feature_channels=3,
+        context_channels=4,
+        hidden_channels=5,
+        use_history_gate=corrupt,
+        runtime_observation_scores=corrupt,
     )
     base_output = SimpleNamespace(
         mask_logits=torch.randn(batch_size, length, queries, 4, 4),
@@ -197,11 +271,16 @@ def test_recurrent_objective_backpropagates_through_time(
         visibility_weight=0.1,
         preferred_track_weight=1.0,
         use_annotation_confidence=True,
+        drop_probability=float(corrupt),
+        warp_probability=float(corrupt),
+        corruption_rng=torch.Generator().manual_seed(7),
     )
     result["loss"].backward()
 
     assert torch.isfinite(result["loss"])
     assert branch.residual_head.weight.grad is not None
+    assert result["dropped_observations"].item() == (length - 1 if corrupt else 0)
+    assert result["corrupted_warps"].item() == (length - 1 if corrupt else 0)
     # A two-frame clip has one refinement step: its new hidden state is never
     # consumed. Recurrent-state parameters need at least a second transition.
     assert (branch.hidden_candidate.weight.grad is not None) == (length > 2)

@@ -1,8 +1,10 @@
-"""Inference-policy behavior without GT inputs, with Codex assistance."""
+"""Inference-policy behavior without GT inputs."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 from flowsis.selection import SelectionTracker, TrackerConfig
@@ -65,21 +67,27 @@ def test_default_retains_confirmation_delay_and_original_refinement():
     assert second.selected is not None and second.selected_mask.all()
 
 
-def test_fallback_returns_raw_base_without_promoting_tentative_track():
+@pytest.mark.parametrize("fallback_mask", ["base", "refined"])
+def test_fallback_returns_requested_mask_without_promoting_tentative_track(
+    fallback_mask,
+):
     model = FlowSISTemporal(
         Base(),
         Flow(),
         Refiner(),
         base_fallback=True,
+        fallback_mask=fallback_mask,
         tracker=SelectionTracker(TrackerConfig(min_hits=3)),
     )
     frame = np.zeros((8, 8, 3), dtype=np.uint8)
     for _ in range(2):
         result = model.infer_frame(frame)
         assert result.used_base_fallback
-        assert not result.selected_mask.any()
+        assert result.fallback_mask_source == fallback_mask
+        assert bool(result.selected_mask.all()) == (fallback_mask == "refined")
         assert not result.tracks[0].is_confirmed
         assert model.selector.selected_track_id is None
+        assert (model.states[result.selected.track_id].logits == 1).all()
     third = model.infer_frame(frame)
     assert not third.used_base_fallback and third.selected_mask.all()
 
@@ -110,3 +118,29 @@ def test_empty_detections_do_not_fabricate_fallback():
     )
     result = model.infer_frame(np.zeros((8, 8, 3), dtype=np.uint8))
     assert result.selected is None and not result.used_base_fallback
+
+
+@pytest.mark.parametrize("fallback_mask", ["base", "refined"])
+def test_stale_fallback_returns_current_mask_without_rewriting_history(
+    monkeypatch, fallback_mask
+):
+    model = FlowSISTemporal(
+        Base(), Flow(), Refiner(), stale_base_fallback=True, fallback_mask=fallback_mask
+    )
+    frame = np.zeros((8, 8, 3), dtype=np.uint8)
+    model.infer_frame(frame)
+    confirmed = model.infer_frame(frame)
+    track = confirmed.tracks[0]
+    stale = replace(track, misses=1, last_detection_index=None)
+    fresh = replace(track, track_id=91, is_confirmed=False)
+    monkeypatch.setattr(model.tracker, "update", lambda *a, **kw: (stale, fresh))
+    monkeypatch.setattr(model.selector, "select", lambda tracks: confirmed.selected)
+
+    result = model.infer_frame(frame)
+
+    assert result.base_fallback_reason == "stale_selection"
+    assert result.selected.track_id == fresh.track_id
+    assert result.fallback_mask_source == fallback_mask
+    assert bool(result.selected_mask.all()) == (fallback_mask == "refined")
+    assert (model.states[fresh.track_id].logits == 1).all()
+    assert model.states[stale.track_id].observation_age == 1

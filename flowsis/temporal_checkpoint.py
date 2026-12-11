@@ -29,6 +29,8 @@ def save_temporal_checkpoint(
                 "context_channels": model.context_channels,
                 "hidden_channels": model.hidden_channels,
                 "residual_limit": model.residual_limit,
+                "use_history_gate": model.history_gate is not None,
+                "runtime_observation_scores": model.runtime_observation_scores,
             },
             "metadata": dict(metadata or {}),
         },

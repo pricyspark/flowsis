@@ -20,6 +20,7 @@ class TemporalOutput:
     photometric_residual: torch.Tensor
     hidden_state: torch.Tensor | None = None
     visibility_logits: torch.Tensor | None = None
+    history_reliability: torch.Tensor | None = None
 
 
 def warp_backward(
@@ -144,6 +145,8 @@ class TemporalRefinementBranch(nn.Module):
         residual_limit: float = 5.0,
         propagation_gate_bias: float = -3.0,
         residual_gate_bias: float = -2.0,
+        use_history_gate: bool = False,
+        runtime_observation_scores: bool = False,
     ) -> None:
         super().__init__()
         if not channels or any(channel <= 0 for channel in channels):
@@ -158,6 +161,8 @@ class TemporalRefinementBranch(nn.Module):
         self.feature_channels = int(feature_channels)
         self.context_channels = int(context_channels)
         self.hidden_channels = int(hidden_channels)
+        self.runtime_observation_scores = runtime_observation_scores
+        self.bypass_history_gate = False
         self.feature_projection = (
             nn.Conv2d(feature_channels, context_channels, kernel_size=1)
             if feature_channels
@@ -208,6 +213,14 @@ class TemporalRefinementBranch(nn.Module):
         nn.init.constant_(self.gate_head.bias[1], residual_gate_bias)
         nn.init.zeros_(self.residual_head.weight)
         nn.init.zeros_(self.residual_head.bias)
+        self.history_gate = None
+        if use_history_gate:
+            # Keep initialization of the shared refiner and the RNG stream paired.
+            with torch.random.fork_rng(devices=[]):
+                head = nn.Linear(16, 1)
+                self.history_gate = nn.Sequential(nn.Linear(6, 16), nn.SiLU(), head)
+            # Keep the initial history weight small without blocking gradients.
+            nn.init.constant_(head.bias, -1.5)
 
     @staticmethod
     def _validate_inputs(
@@ -306,6 +319,8 @@ class TemporalRefinementBranch(nn.Module):
         observation_score: torch.Tensor | None = None,
         class_agreement: torch.Tensor | None = None,
         frame_delta: torch.Tensor | None = None,
+        history_age: torch.Tensor | None = None,
+        aligned_history_logits: torch.Tensor | None = None,
     ) -> TemporalOutput:
         self._validate_inputs(
             current_frame,
@@ -323,6 +338,11 @@ class TemporalRefinementBranch(nn.Module):
             previous_frame, size=output_size, mode="bilinear", align_corners=False
         )
         propagated_logits, validity = warp_backward(previous_logits, flow)
+        if aligned_history_logits is not None:
+            if aligned_history_logits.shape != previous_logits.shape:
+                raise ValueError("Aligned history logits must match previous logits.")
+            # A diagnostic reset supplies logits already in current coordinates.
+            propagated_logits = aligned_history_logits
         warped_previous_frame, _ = warp_backward(previous_frame, flow)
 
         batch_size, _, height, width = current_base_logits.shape
@@ -440,6 +460,35 @@ class TemporalRefinementBranch(nn.Module):
 
         gate_logits = self.gate_head(features)
         propagation_gate = gate_logits[:, :1].sigmoid() * validity
+        history_reliability = None
+        if self.history_gate is not None and not self.bypass_history_gate:
+            # Pool over candidate foreground so small tools are not drowned out
+            # by background agreement. Use soft masks for near-empty inputs.
+            current = effective_base.float().sigmoid() * observation_map
+            history = propagated_logits.float().sigmoid()
+            foreground = torch.maximum(current, history)
+            area = foreground.sum(dim=(-2, -1)).clamp_min(1e-6)
+            valid_foreground = foreground * validity
+            valid_area = valid_foreground.sum(dim=(-2, -1))
+            safe_valid_area = valid_area.clamp_min(1e-6)
+            scalar_features = torch.cat(
+                (
+                    observation_map[..., 0, 0],
+                    score_map[..., 0, 0] * observation_map[..., 0, 0],
+                    torch.log1p(metadata_map(history_age, 1.0)[..., 0, 0].clamp(0, 32))
+                    / 3.5,
+                    valid_area / area,
+                    ((current - history).abs() * validity).sum(dim=(-2, -1))
+                    / safe_valid_area,
+                    (photometric_residual * valid_foreground).sum(dim=(-2, -1))
+                    / safe_valid_area,
+                ),
+                dim=1,
+            )
+            history_reliability = self.history_gate(
+                scalar_features.to(features.dtype)
+            ).sigmoid()
+            propagation_gate = propagation_gate * history_reliability[:, :, None, None]
         residual_gate = gate_logits[:, 1:].sigmoid()
         logit_residual = self.residual_limit * torch.tanh(self.residual_head(features))
         propagation_scale = torch.tanh(self.propagation_strength)
@@ -469,6 +518,7 @@ class TemporalRefinementBranch(nn.Module):
             photometric_residual=photometric_residual,
             hidden_state=hidden_state,
             visibility_logits=visibility_logits,
+            history_reliability=history_reliability,
         )
 
 
