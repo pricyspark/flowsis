@@ -1,4 +1,4 @@
-"""Temporal comparison contracts, prepared with Codex assistance."""
+"""Temporal comparison contracts."""
 
 from types import SimpleNamespace
 
@@ -16,12 +16,34 @@ def clip_sample():
     return {
         "frames": torch.zeros(3, 3, 8, 8),
         "masks": masks,
+        "boxes": torch.tensor([[[0.25, 0.25, 0.75, 0.75]]] * 3),
         "labels": torch.zeros(3, 1, dtype=torch.long),
         "mask_valid": torch.ones(3, 1, dtype=torch.bool),
         "visible": torch.ones(3, 1, dtype=torch.bool),
         "ignore": torch.zeros(3, 8, 8, dtype=torch.bool),
         "track_ids": ("tool",),
     }
+
+
+def overlap_sample():
+    sample = clip_sample()
+    sample["boxes"] = torch.tensor(
+        [
+            [[0, 0, 0.75, 0.75], [0.25, 0.25, 1, 1]],
+            [[0, 0, 0.25, 0.25], [0.75, 0.75, 1, 1]],
+            [[0, 0, 0.5, 0.5], [0, 0, 0, 0]],
+        ]
+    )
+    sample["masks"] = torch.zeros(3, 2, 8, 8)
+    for position in range(3):
+        for track in range(2):
+            x0, y0, x1, y1 = (sample["boxes"][position, track] * 8).int().tolist()
+            sample["masks"][position, track, y0:y1, x0:x1] = 1
+    sample["labels"] = torch.zeros(3, 2, dtype=torch.long)
+    sample["mask_valid"] = torch.tensor([[True, True], [True, True], [True, False]])
+    sample["visible"] = sample["mask_valid"].clone()
+    sample["track_ids"] = ("first", "second")
+    return sample
 
 
 def test_evaluation_chunks_never_cross_intervals_or_repeat_frames():
@@ -46,8 +68,12 @@ def test_mask_scores_ignore_pixels_and_count_missing_prediction_as_zero():
     assert evaluation.mask_metrics(None, target, ignore, 0.5) == (0.0, 0.0)
 
 
-def test_oracle_identity_branch_has_zero_paired_delta_at_every_position(monkeypatch):
-    sample = clip_sample()
+@pytest.mark.parametrize("sample_factory", [clip_sample, overlap_sample])
+def test_oracle_identity_branch_has_zero_paired_delta_at_every_position(
+    monkeypatch, sample_factory
+):
+    sample = sample_factory()
+    tracks = len(sample["track_ids"])
     batch = {
         key: value[None]
         for key, value in sample.items()
@@ -56,17 +82,17 @@ def test_oracle_identity_branch_has_zero_paired_delta_at_every_position(monkeypa
     batch["boxes"] = torch.zeros(1, 3, 1, 4)
     batch["base_valid"] = batch["mask_valid"]
     monkeypatch.setattr(evaluation, "collate_temporal_clips", lambda _: batch)
-    logits = torch.where(sample["masks"][0, 0].bool(), 5.0, -5.0)
+    logits = torch.where(sample["masks"][0].bool(), 5.0, -5.0)
     output = SimpleNamespace(pixel_features=torch.zeros(1, 1, 2, 8, 8))
     monkeypatch.setattr(evaluation, "_base_sequence", lambda *a, **kw: output)
     monkeypatch.setattr(
         evaluation,
         "select_training_observations",
         lambda *args: (
-            logits.reshape(1, 1, 1, 1, 8, 8),
-            torch.ones(1, 1, 1),
-            torch.ones(1, 1, 1, 1),
-            torch.ones(1, 1, 1, dtype=torch.bool),
+            logits.reshape(1, 1, tracks, 1, 8, 8),
+            torch.ones(1, 1, tracks),
+            torch.ones(1, 1, tracks, 1),
+            torch.ones(1, 1, tracks, dtype=torch.bool),
         ),
     )
     branch = TemporalRefinementBranch(
@@ -75,8 +101,11 @@ def test_oracle_identity_branch_has_zero_paired_delta_at_every_position(monkeypa
     base = SimpleNamespace(device=torch.device("cpu"), mask_threshold=0.5)
     flow = lambda a, b: torch.zeros(a.shape[0], 2, *a.shape[-2:])
     rows = evaluation.oracle_clip(base, flow, branch, sample, ClipSpec("v", 0, 3, 1))
-    assert [row["position"] for row in rows] == [0, 1, 2]
-    assert all(row["base_dice"] == 1 and row["delta_dice"] == 0 for row in rows)
+    assert {row["position"] for row in rows} == {0, 1, 2}
+    assert len(rows) == int(sample["mask_valid"].sum())
+    assert all(row["delta_dice"] == 0 for row in rows)
+    expected = evaluation.clip_overlap_strata(sample, 0.0)
+    assert all(row["overlap_stratum"] == expected[row["position"]] for row in rows)
 
 
 def test_runtime_warmup_miss_and_reset_are_reported_separately():
@@ -131,7 +160,7 @@ def test_summary_retains_pairing_position_support_and_equal_video_mean():
 
 
 def test_cli_writes_position_plot_csv_and_summary(tmp_path, monkeypatch):
-    sample = clip_sample()
+    sample = overlap_sample()
 
     class Dataset:
         frame_indices = {"v": [0, 1, 2]}
@@ -157,9 +186,17 @@ def test_cli_writes_position_plot_csv_and_summary(tmp_path, monkeypatch):
     monkeypatch.setattr(
         evaluation,
         "oracle_clip",
-        lambda base, flow, temporal, sample, spec: [
+        lambda base, flow, temporal, sample, spec, **kw: [
             evaluation.frame_record(
-                "oracle_matched", spec, i, "t", (0.5, 0.4), (0.5 + 0.05 * i, 0.4)
+                "oracle_matched",
+                spec,
+                i,
+                "t",
+                (0.5, 0.4),
+                (0.5 + 0.05 * i, 0.4),
+                overlap_stratum=evaluation.clip_overlap_strata(
+                    sample, kw["overlap_iou_threshold"]
+                )[i],
             )
             for i in range(3)
         ],
@@ -191,6 +228,138 @@ def test_cli_writes_position_plot_csv_and_summary(tmp_path, monkeypatch):
     assert summary["metrics"]["oracle_matched"]["by_position"]["2"][
         "delta_dice"
     ] == pytest.approx(0.1)
+    assert summary["overlap_coverage"]["overlapping"] == {
+        "input_frames": 1,
+        "scored_frames": {"oracle_matched": 1},
+    }
+    assert summary["overlap_coverage"]["nonoverlapping"]["input_frames"] == 2
+    groups = summary["metrics"]["oracle_matched"]["overlap_strata"]
+    assert groups["overlapping"]["overall"]["delta_dice"] == 0
+    assert groups["nonoverlapping"]["overall"]["delta_dice"] == pytest.approx(0.075)
+    assert groups["empty"] is None
+    assert "overlap_stratum" in (tmp_path / "frames.csv").read_text().splitlines()[0]
+
+
+def test_temporal_overlap_groups_use_visible_boxes_even_without_masks():
+    sample = overlap_sample()
+    sample["mask_valid"][0, 1] = False  # Box-only companion still intersects.
+    assert evaluation.clip_overlap_strata(sample, 0.0) == [
+        "overlapping",
+        "nonoverlapping",
+        "nonoverlapping",
+    ]
+    assert evaluation.clip_overlap_strata(sample, 0.5) == ["nonoverlapping"] * 3
+    sample["visible"][0, 1] = False
+    sample["visible"][2] = False
+    assert evaluation.clip_overlap_strata(sample, 0.0) == [
+        "nonoverlapping",
+        "nonoverlapping",
+        "empty",
+    ]
+
+
+def test_overlap_summary_keeps_paired_deltas_positions_and_video_weighting():
+    rows = [
+        evaluation.frame_record(
+            "oracle",
+            ClipSpec("long", 0, 3, 1),
+            position,
+            track,
+            (0.5, 0.4),
+            (0.7, 0.5),
+            overlap_stratum="overlapping",
+        )
+        for position in (0, 1)
+        for track in ("a", "b")
+    ]
+    rows.append(
+        evaluation.frame_record(
+            "oracle",
+            ClipSpec("short", 0, 3, 1),
+            2,
+            "a",
+            (0.5, 0.4),
+            (0.3, 0.3),
+            overlap_stratum="overlapping",
+        )
+    )
+    rows.append(
+        evaluation.frame_record(
+            "oracle",
+            ClipSpec("short", 0, 3, 1),
+            1,
+            "a",
+            (0.5, 0.4),
+            (0.5, 0.4),
+            overlap_stratum="nonoverlapping",
+        )
+    )
+    groups = evaluation.summarize_frames(rows)["oracle"]["overlap_strata"]
+    overlap = groups["overlapping"]
+    assert overlap["overall"]["count"] == 5
+    assert overlap["overall"]["frames"] == 3
+    assert overlap["overall"]["delta_dice"] == pytest.approx(0.12)
+    assert overlap["equal_video_delta_dice"] == pytest.approx(0)
+    assert overlap["subsequent_frames"]["delta_dice"] == pytest.approx(0.2 / 3)
+    assert overlap["by_position"]["2"]["count"] == 1
+    assert groups["nonoverlapping"]["overall"]["delta_dice"] == 0
+    assert groups["empty"] is None
+
+
+def test_runtime_diagnostics_expose_excluded_overlapping_frames():
+    sample = overlap_sample()
+    prediction = SimpleNamespace(scores=torch.empty(0))
+    model = SimpleNamespace(
+        reset=lambda: None,
+        device=torch.device("cpu"),
+        base=SimpleNamespace(
+            infer_frame=lambda frame: SimpleNamespace(instances=prediction),
+            mask_threshold=0.5,
+        ),
+        infer_frame=lambda frame: SimpleNamespace(selected=None, tracks=()),
+    )
+    diagnostics = []
+    rows = evaluation.runtime_clip(
+        model, sample, ClipSpec("v", 0, 3, 1), diagnostics=diagnostics
+    )
+    assert [row["overlap_stratum"] for row in diagnostics] == [
+        "overlapping",
+        "nonoverlapping",
+        "nonoverlapping",
+    ]
+    assert [row["visible_targets"] for row in diagnostics] == [2, 2, 1]
+    assert len(rows) == 1
+    assert rows[0]["position"] == 2
+    assert rows[0]["overlap_stratum"] == "nonoverlapping"
+    # With a box-only companion there is one scorable target in the overlap frame.
+    sample["mask_valid"][0, 1] = False
+    rows = evaluation.runtime_clip(model, sample, ClipSpec("v", 0, 3, 1))
+    assert rows[0]["overlap_stratum"] == "overlapping"
+    assert rows[0]["base_dice"] == rows[0]["temporal_dice"] == 0
+
+
+@pytest.mark.parametrize("threshold", ["-0.1", "1.1", "nan"])
+def test_temporal_cli_rejects_invalid_overlap_threshold(
+    monkeypatch, tmp_path, threshold
+):
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "evaluate",
+            "--dataset-path",
+            "unused",
+            "--base-model",
+            "unused",
+            "--mode",
+            "base",
+            "--output-dir",
+            str(tmp_path),
+            "--overlap-iou-threshold",
+            threshold,
+        ],
+    )
+    with pytest.raises(SystemExit, match="2"):
+        evaluation.main()
 
 
 @pytest.mark.parametrize("length", [2, 4, 8, 16, 32, 64, 0])

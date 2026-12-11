@@ -1,4 +1,4 @@
-"""Paired sequential temporal evaluation, prepared with Codex assistance."""
+"""Paired sequential temporal evaluation."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import torch.nn.functional as F
 
 from flowsis.base import FlowSISBase
 from flowsis.base_checkpoint import load_base
+from flowsis.cli.eval.temporal_candidate_audit import CandidateAudit
 from flowsis.cli.train.train_temporal import (
     _base_sequence,
     _label_names,
@@ -24,6 +25,7 @@ from flowsis.cli.train.train_temporal import (
 )
 from flowsis.data.loaders import load_local_dataset, temporal_dataset_view
 from flowsis.data.temporal import ClipSpec, TemporalClipDataset, collate_temporal_clips
+from flowsis.matching import box_overlap_stratum
 from flowsis.pretrained.flow import PTLFlowEstimator, load_flow_estimator
 from flowsis.temporal import TemporalRefinementBranch, resize_flow
 from flowsis.temporal_checkpoint import load_temporal_checkpoint
@@ -37,6 +39,7 @@ class FrameMetric(TypedDict):
     position: int
     frame_index: int
     track_id: str
+    overlap_stratum: str
     base_dice: float
     temporal_dice: float
     delta_dice: float
@@ -48,6 +51,7 @@ class FrameMetric(TypedDict):
 class ClipSample(TypedDict):
     frames: torch.Tensor
     masks: torch.Tensor
+    boxes: torch.Tensor
     labels: torch.Tensor
     mask_valid: torch.Tensor
     visible: torch.Tensor
@@ -55,12 +59,29 @@ class ClipSample(TypedDict):
     track_ids: tuple[str, ...]
 
 
-class ModeSummary(TypedDict):
+class GroupSummary(TypedDict):
     overall: dict[str, float]
     subsequent_frames: dict[str, float] | None
     per_video: dict[str, dict[str, float]]
     by_position: dict[str, dict[str, float]]
     equal_video_delta_dice: float
+
+
+class ModeSummary(GroupSummary):
+    overlap_strata: dict[str, GroupSummary | None]
+
+
+OVERLAP_STRATA = ("overlapping", "nonoverlapping", "empty", "unknown")
+
+
+def clip_overlap_strata(sample: ClipSample, threshold: float) -> list[str]:
+    """Include visible box-only companions even when their masks cannot be scored."""
+    boxes = sample["boxes"]
+    valid = sample["visible"] & (boxes[..., 2:] > boxes[..., :2]).all(dim=-1)
+    return [
+        box_overlap_stratum(frame_boxes[frame_valid], threshold)
+        for frame_boxes, frame_valid in zip(boxes, valid, strict=True)
+    ]
 
 
 def evaluation_clips(
@@ -130,6 +151,8 @@ def frame_record(
     track: str,
     base: tuple[float, float],
     temporal: tuple[float, float],
+    *,
+    overlap_stratum: str = "unknown",
 ) -> FrameMetric:
     return {
         "mode": mode,
@@ -138,6 +161,7 @@ def frame_record(
         "position": position,
         "frame_index": spec.frame_indices[position],
         "track_id": track,
+        "overlap_stratum": overlap_stratum,
         "base_dice": base[0],
         "temporal_dice": temporal[0],
         "delta_dice": temporal[0] - base[0],
@@ -154,14 +178,18 @@ def oracle_clip(
     temporal: TemporalRefinementBranch,
     sample: ClipSample,
     spec: ClipSpec,
+    *,
+    overlap_iou_threshold: float = 0.0,
 ) -> list[FrameMetric]:
     """GT query/track matching isolates refinement from runtime association."""
     batch = collate_temporal_clips([sample])
+    strata = clip_overlap_strata(sample, overlap_iou_threshold)
     frames = batch["frames"].to(base.device)
     track_count = batch["labels"].shape[-1]
     if track_count == 0:
         return []
     previous_logits = previous_hidden = previous_classes = previous_features = None
+    observation_age = frames.new_zeros(track_count)
     rows = []
     for position in range(spec.length):
         output = _base_sequence(
@@ -172,6 +200,7 @@ def oracle_clip(
             batch["labels"][:, position : position + 1].to(base.device),
             batch["boxes"][:, position : position + 1].to(base.device),
             batch["base_valid"][:, position : position + 1].to(base.device),
+            **({"runtime_scores": True} if temporal.runtime_observation_scores else {}),
         )
         logits, scores = logits[0, 0], scores[0, 0]
         classes, observed = classes[0, 0], observed[0, 0]
@@ -189,6 +218,7 @@ def oracle_clip(
             assert previous_hidden is not None and previous_features is not None
             agreement = 1 - 0.5 * (classes - previous_classes).abs().sum(-1)
             backward = flow(frames[:, position], frames[:, position - 1])
+            observation_age = observation_age + spec.stride
             result = temporal(
                 frames[:, position].expand(track_count, -1, -1, -1),
                 frames[:, position - 1].expand(track_count, -1, -1, -1),
@@ -204,9 +234,11 @@ def oracle_clip(
                 observation_score=scores,
                 class_agreement=torch.where(observed, agreement, 0.0),
                 frame_delta=logits.new_full((track_count,), spec.stride),
+                history_age=observation_age,
             )
             refined, previous_hidden = result.final_logits, result.hidden_state
             previous_classes = torch.where(observed[:, None], classes, previous_classes)
+        observation_age = torch.where(observed, 0.0, observation_age)
         for track in range(track_count):
             target = batch["masks"][0, position, track].to(base.device)
             ignore = batch["ignore"][0, position].to(base.device)
@@ -228,6 +260,7 @@ def oracle_clip(
                         base.mask_threshold,
                     ),
                     mask_metrics(refined[track], target, ignore, base.mask_threshold),
+                    overlap_stratum=strata[position],
                 )
             )
         previous_logits, previous_features = refined, features
@@ -243,19 +276,58 @@ def runtime_clip(
     diagnostics: list[dict[str, object]] | None = None,
     background_valid: list[bool] | None = None,
     image_paths: Sequence[str] | None = None,
+    overlap_iou_threshold: float = 0.0,
+    candidate_audit: CandidateAudit | None = None,
 ) -> list[FrameMetric]:
     """Compare stateless top-score base selection with actual temporal selection."""
     model.reset()
+    strata = clip_overlap_strata(sample, overlap_iou_threshold)
     rows = []
     for position, rgb in enumerate(sample["frames"]):
         bgr = (rgb.permute(1, 2, 0).numpy()[..., ::-1] * 255).round().astype(np.uint8)
         bgr = np.ascontiguousarray(bgr)
         prediction = model.base.infer_frame(bgr).instances
-        refined = model.infer_frame(bgr)  # No GT enters runtime inference.
+        refined = (
+            model.infer_frame(bgr, capture_candidates=True)
+            if candidate_audit is not None
+            else model.infer_frame(bgr)
+        )  # Ground truth is used only after inference.
         valid = sample["mask_valid"][position] & sample["visible"][position]
         targets = torch.nonzero(valid, as_tuple=False).flatten()
+        annotated_empty = bool(background_valid and background_valid[position])
+        if candidate_audit is not None:
+            occluded = (
+                (~sample["visible"][position] & (sample["labels"][position] >= 0))
+                .nonzero()
+                .flatten()
+            )
+            candidate_audit.add_frame(
+                prediction,
+                refined,
+                sample["masks"][position, targets],
+                sample["labels"][position, targets],
+                tuple(sample["track_ids"][int(track)] for track in targets),
+                sample["ignore"][position],
+                video=spec.video_id,
+                clip_start=spec.start,
+                frame=spec.frame_indices[position],
+                overlap=strata[position],
+                annotated_empty=annotated_empty,
+                mask_threshold=model.base.mask_threshold,
+                occluded_ids=tuple(
+                    sample["track_ids"][int(track)] for track in occluded
+                ),
+            )
         if diagnostics is not None:
             selected = refined.selected
+            selected_track = next(
+                (
+                    t
+                    for t in getattr(refined, "tracks", ())
+                    if selected is not None and t.track_id == selected.track_id
+                ),
+                None,
+            )
             chosen = (
                 int(prediction.scores.argmax()) if prediction.scores.numel() else None
             )
@@ -266,10 +338,9 @@ def runtime_clip(
                     "clip_start": spec.start,
                     "frame_index": spec.frame_indices[position],
                     "position": position,
+                    "overlap_stratum": strata[position],
                     "visible_targets": targets.numel(),
-                    "annotated_empty": bool(
-                        background_valid and background_valid[position]
-                    ),
+                    "annotated_empty": annotated_empty,
                     "target_label": (
                         int(sample["labels"][position, int(targets[0])])
                         if targets.numel() == 1
@@ -286,6 +357,23 @@ def runtime_clip(
                     "selected_track_id": selected.track_id if selected else None,
                     "selected_score": selected.score if selected else None,
                     "used_base_fallback": getattr(refined, "used_base_fallback", False),
+                    "base_fallback_reason": getattr(
+                        refined, "base_fallback_reason", None
+                    ),
+                    "fallback_mask_source": getattr(
+                        refined, "fallback_mask_source", None
+                    ),
+                    "selected_track_misses": (
+                        selected_track.misses if selected_track is not None else None
+                    ),
+                    "history_reliability": (
+                        getattr(refined, "history_reliability_by_track", {}).get(
+                            selected.track_id
+                        )
+                        if selected is not None
+                        and not getattr(refined, "used_base_fallback", False)
+                        else None
+                    ),
                     "image_path": (
                         image_paths[position] if image_paths is not None else ""
                     ),
@@ -341,6 +429,7 @@ def runtime_clip(
                 mask_metrics(
                     temporal_logits, target, ignore, model.base.mask_threshold
                 ),
+                overlap_stratum=strata[position],
             )
         )
     return rows
@@ -348,9 +437,14 @@ def runtime_clip(
 
 @torch.inference_mode()
 def stateless_clip(
-    base: FlowSISBase, sample: ClipSample, spec: ClipSpec
+    base: FlowSISBase,
+    sample: ClipSample,
+    spec: ClipSpec,
+    *,
+    overlap_iou_threshold: float = 0.0,
 ) -> list[FrameMetric]:
     rows = []
+    strata = clip_overlap_strata(sample, overlap_iou_threshold)
     for position, rgb in enumerate(sample["frames"]):
         bgr = np.ascontiguousarray(
             (rgb.permute(1, 2, 0).numpy()[..., ::-1] * 255).round().astype(np.uint8)
@@ -380,6 +474,7 @@ def stateless_clip(
                 sample["track_ids"][track],
                 metrics,
                 metrics,
+                overlap_stratum=strata[position],
             )
         )
     return rows
@@ -390,6 +485,7 @@ def summarize_frames(rows: list[FrameMetric]) -> dict[str, ModeSummary]:
         values = [cast(Mapping[str, object], row) for row in group]
         return {
             "count": len(group),
+            "frames": len({(row["video_id"], row["frame_index"]) for row in group}),
             "videos": len({row["video_id"] for row in group}),
             "delta_dice_std": statistics.pstdev(row["delta_dice"] for row in group),
             **{
@@ -409,15 +505,13 @@ def summarize_frames(rows: list[FrameMetric]) -> dict[str, ModeSummary]:
             / len(group),
         }
 
-    result: dict[str, ModeSummary] = {}
-    for mode in sorted({row["mode"] for row in rows}):
-        selected = [row for row in rows if row["mode"] == mode]
+    def summarize_group(selected: list[FrameMetric]) -> GroupSummary:
         videos: dict[str, list[FrameMetric]] = defaultdict(list)
         positions: dict[int, list[FrameMetric]] = defaultdict(list)
         for row in selected:
             videos[row["video_id"]].append(row)
             positions[row["position"]].append(row)
-        result[mode] = {
+        return {
             "overall": mean_metrics(selected),
             "subsequent_frames": (
                 mean_metrics([r for r in selected if r["position"] > 0])
@@ -433,6 +527,21 @@ def summarize_frames(rows: list[FrameMetric]) -> dict[str, ModeSummary]:
                 float(mean_metrics(group)["delta_dice"]) for group in videos.values()
             )
             / len(videos),
+        }
+
+    result: dict[str, ModeSummary] = {}
+    for mode in sorted({row["mode"] for row in rows}):
+        selected = [row for row in rows if row["mode"] == mode]
+        groups = {
+            stratum: [row for row in selected if row["overlap_stratum"] == stratum]
+            for stratum in OVERLAP_STRATA
+        }
+        result[mode] = {
+            **summarize_group(selected),
+            "overlap_strata": {
+                stratum: summarize_group(group) if group else None
+                for stratum, group in groups.items()
+            },
         }
     return result
 
@@ -459,11 +568,78 @@ def main() -> None:
         help="Evaluate every interval frame, including singleton tails; clip-length 0 means full intervals.",
     )
     parser.add_argument("--base-fallback", action="store_true")
+    parser.add_argument("--stale-base-fallback", action="store_true")
+    parser.add_argument(
+        "--fallback-mask",
+        choices=("base", "refined"),
+        default="base",
+        help="Return the raw or already refined mask of the same current fallback query.",
+    )
+    parser.add_argument("--bypass-history-gate", action="store_true")
+    parser.add_argument(
+        "--candidate-audit",
+        action="store_true",
+        help="Score accepted current and temporal masks against all visible annotated targets.",
+    )
+    parser.add_argument("--candidate-min-dice", type=float, default=0.5)
+    parser.add_argument(
+        "--association-benchmark",
+        action="store_true",
+        help="Audit confirmed tracks against annotated IDs and score switches, recovery and empty frames.",
+    )
+    parser.add_argument(
+        "--state-reset-probe",
+        choices=("drop", "swap"),
+        help="Run a paired oracle-track recovery probe instead of normal evaluation.",
+    )
+    parser.add_argument("--probe-warmup", type=int, default=3)
+    parser.add_argument("--probe-gap", type=int, default=2)
+    parser.add_argument("--probe-recovery", type=int, default=5)
     parser.add_argument("--skip-initial-refinement", action="store_true")
     parser.add_argument("--identity-refinement", action="store_true")
     parser.add_argument("--max-videos", type=int)
     parser.add_argument("--max-frames-per-video", type=int)
+    parser.add_argument(
+        "--overlap-iou-threshold",
+        type=float,
+        default=0.0,
+        help="Group frames as overlapping when any visible ground-truth box pair "
+        "has IoU strictly above this value (default: any positive intersection).",
+    )
     args = parser.parse_args()
+    if args.fallback_mask == "refined" and (
+        not (args.base_fallback or args.stale_base_fallback)
+        or args.mode not in ("runtime", "both")
+        or args.state_reset_probe
+    ):
+        parser.error(
+            "--fallback-mask refined requires runtime evaluation with fallback enabled."
+        )
+    if (args.candidate_audit or args.association_benchmark) and (
+        args.state_reset_probe or args.mode not in ("runtime", "both")
+    ):
+        parser.error(
+            "Candidate and association audits require normal runtime or both mode."
+        )
+    if not 0.0 < args.candidate_min_dice <= 1.0:
+        parser.error("--candidate-min-dice must be in (0, 1].")
+    if args.state_reset_probe:
+        if args.mode == "base" or not args.temporal_model:
+            parser.error("The state-reset probe requires a temporal checkpoint.")
+        if args.probe_warmup < 2 or min(args.probe_gap, args.probe_recovery) < 1:
+            parser.error(
+                "The probe needs at least two warm-up frames and positive gap and recovery lengths."
+            )
+        if (
+            args.clip_length
+            and args.clip_length
+            < args.probe_warmup + args.probe_gap + args.probe_recovery
+        ):
+            parser.error(
+                "--clip-length must fit the probe warm-up, gap, and recovery windows."
+            )
+    if not 0.0 <= args.overlap_iou_threshold <= 1.0:
+        parser.error("--overlap-iou-threshold must be between 0 and 1.")
     if args.mode != "base" and not args.temporal_model:
         parser.error("--temporal-model is required except in base mode.")
     if any(
@@ -514,24 +690,84 @@ def main() -> None:
             .eval()
         )
         temporal = load_temporal_checkpoint(args.temporal_model, device=args.device)
+        if args.bypass_history_gate:
+            if temporal.history_gate is None:
+                parser.error(
+                    "--bypass-history-gate requires a checkpoint trained with --history-gate."
+                )
+            temporal.bypass_history_gate = True
         if args.identity_refinement:
             with torch.no_grad():
                 temporal.propagation_strength.zero_()
                 temporal.residual_strength.zero_()
         options = {}
-        if args.base_fallback or args.skip_initial_refinement:
+        if (
+            args.base_fallback
+            or args.skip_initial_refinement
+            or args.stale_base_fallback
+        ):
             options = {
                 "base_fallback": args.base_fallback,
+                "stale_base_fallback": args.stale_base_fallback,
+                "fallback_mask": args.fallback_mask,
                 "skip_initial_refinement": args.skip_initial_refinement,
             }
-        runtime = FlowSISTemporal(base, flow, temporal, **options)
+        if not args.state_reset_probe:
+            runtime = FlowSISTemporal(base, flow, temporal, **options)
+    if args.state_reset_probe:
+        from flowsis.cli.eval.temporal_state_probe import probe_clip, write_probe
+
+        assert flow is not None and temporal is not None
+        probe_rows = []
+        for spec in specs:
+            sample = cast(ClipSample, dataset[spec])
+            probe_rows.extend(
+                probe_clip(
+                    base,
+                    flow,
+                    temporal,
+                    sample,
+                    spec,
+                    corruption=args.state_reset_probe,
+                    warmup=args.probe_warmup,
+                    gap=args.probe_gap,
+                    recovery=args.probe_recovery,
+                )
+            )
+        write_probe(
+            args.output_dir,
+            probe_rows,
+            config={**vars(args), "output_dir": str(args.output_dir)},
+            clips=len(specs),
+        )
+        print(
+            f"Probed {sum(row['phase'] == 'recovery' and row['offset'] == 0 for row in probe_rows)} events across {len(specs)} clips."
+        )
+        return
     diagnostics: list[dict[str, object]] = []
     rows: list[FrameMetric] = []
+    candidate_audit = (
+        CandidateAudit(args.candidate_min_dice, association=args.association_benchmark)
+        if args.candidate_audit or args.association_benchmark
+        else None
+    )
+    input_overlap_counts = dict.fromkeys(OVERLAP_STRATA, 0)
     for spec in specs:
         sample = cast(ClipSample, dataset[spec])
+        for stratum in clip_overlap_strata(sample, args.overlap_iou_threshold):
+            input_overlap_counts[stratum] += 1
         if args.mode in ("both", "oracle"):
             assert flow is not None and temporal is not None
-            rows.extend(oracle_clip(base, flow, temporal, sample, spec))
+            rows.extend(
+                oracle_clip(
+                    base,
+                    flow,
+                    temporal,
+                    sample,
+                    spec,
+                    overlap_iou_threshold=args.overlap_iou_threshold,
+                )
+            )
         if args.mode in ("both", "runtime"):
             assert runtime is not None
             empty = [
@@ -550,15 +786,23 @@ def main() -> None:
                         str(dataset.rows[(spec.video_id, index)].get("image_path", ""))
                         for index in spec.frame_indices
                     ],
+                    overlap_iou_threshold=args.overlap_iou_threshold,
+                    candidate_audit=candidate_audit,
                 )
             )
         if args.mode == "base":
-            rows.extend(stateless_clip(base, sample, spec))
+            rows.extend(
+                stateless_clip(
+                    base, sample, spec, overlap_iou_threshold=args.overlap_iou_threshold
+                )
+            )
         print(
             f"Evaluated {spec.video_id} start={spec.start} length={spec.length}",
             flush=True,
         )
-    if not rows:
+    if candidate_audit is not None:
+        candidate_audit.write(args.output_dir)
+    if not rows and candidate_audit is None:
         raise ValueError(
             "No visible mask-valid evaluation targets for the requested mode."
         )
@@ -579,6 +823,20 @@ def main() -> None:
         "label_names": list(base.label_names),
         "clips": len(specs),
         "input_frames": sum(spec.length for spec in specs),
+        "overlap_coverage": {
+            stratum: {
+                "input_frames": input_overlap_counts[stratum],
+                "scored_frames": {
+                    mode: (
+                        metrics["overlap_strata"][stratum]["overall"]["frames"]
+                        if metrics["overlap_strata"][stratum] is not None
+                        else 0
+                    )
+                    for mode, metrics in metrics_by_mode.items()
+                },
+            }
+            for stratum in OVERLAP_STRATA
+        },
         "runtime_coverage": {
             "frames": len(diagnostics),
             "annotated_empty_frames": sum(
@@ -597,9 +855,13 @@ def main() -> None:
             "Runtime scores only frames with one visible mask-valid target; missing/wrong-class selections score zero.",
             "Later positions can have fewer videos; use counts, paired deltas and per-video results, not raw frame-0 comparisons.",
             "Frames within a recording are correlated; no frame-level significance claims are made.",
+            "Overlap uses visible, positive-area ground-truth boxes, including box-only companions; box intersection is an occlusion proxy.",
+            "Overlap strata preserve paired comparisons and frame positions without resetting state when overlap changes; unsupported groups are null.",
         ],
     }
     (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    if not rows:
+        return  # An audit can cover only multi-tool or reviewed empty frames.
     if rows:
         with (args.output_dir / "frames.csv").open("w", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=list(rows[0]))

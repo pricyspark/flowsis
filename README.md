@@ -120,6 +120,12 @@ flowsis-evaluate-base \
   --dataset-path data/segmentation-dataset \
   --split test
 
+flowsis-evaluate-temporal \
+  --dataset-path ../flowsis-data/exports/combined-dataset \
+  --base-model outputs/base/best \
+  --temporal-model outputs/temporal/temporal-best.pt \
+  --output-dir outputs/temporal-eval
+
 # Same-checkpoint reliance tests; retraining is still required for causal claims
 flowsis-ablate-base \
   --model-path outputs/base/best \
@@ -150,6 +156,18 @@ Single-tool images are nonoverlapping; `object_count_strata` still distinguishes
 single-tool and multi-tool performance. Box intersection is a proxy for occlusion,
 not proof of it. Metrics without supporting images or targets are `null` in the
 overlap groups. `--pr-output-dir` includes separate curves for groups with targets.
+
+Temporal evaluation (`flowsis-evaluate-temporal`) accepts the
+same `--overlap-iou-threshold`. Each mode's `overlap_strata` in `summary.json`
+preserves paired base/temporal Dice and IoU, deltas, per-video means, frame-position
+breakdowns, and post-initialization scores. Grouping uses visible, positive-area
+ground-truth boxes, including companions without valid masks. `frames.csv` and
+`runtime_diagnostics.csv` include `overlap_stratum`; `overlap_coverage` reports
+input and scored frame counts. Clips run continuously when overlap changes.
+Oracle mode scores multi-tool frames. Runtime/base policy comparisons still
+require exactly one visible mask-valid target, so multi-target overlap frames
+appear in coverage but are excluded from those scores. Unsupported groups are
+`null`; they do not imply zero performance.
 
 The dataset builder keeps connected physical-tool and capture-session groups
 in one split, preventing rotation, setup, and background leakage. Only reviewed,
