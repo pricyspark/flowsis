@@ -17,6 +17,26 @@ def center_to_corners(boxes: torch.Tensor) -> torch.Tensor:
     return torch.cat((center - half_size, center + half_size), dim=-1)
 
 
+def box_overlap_stratum(boxes: torch.Tensor, threshold: float) -> str:
+    """Group ground-truth corner boxes by pairwise IoU."""
+    if boxes.shape[0] == 0:
+        return "empty"
+    pairs = torch.triu_indices(len(boxes), len(boxes), offset=1, device=boxes.device)
+    left, right = boxes[pairs[0]], boxes[pairs[1]]
+    intersection = (
+        (
+            torch.minimum(left[:, 2:], right[:, 2:])
+            - torch.maximum(left[:, :2], right[:, :2])
+        )
+        .clamp_min(0.0)
+        .prod(dim=-1)
+    )
+    left_area = (left[:, 2:] - left[:, :2]).clamp_min(0.0).prod(dim=-1)
+    right_area = (right[:, 2:] - right[:, :2]).clamp_min(0.0).prod(dim=-1)
+    iou = intersection / (left_area + right_area - intersection).clamp_min(1e-7)
+    return "overlapping" if bool((iou > threshold).any()) else "nonoverlapping"
+
+
 def pairwise_generalized_iou(
     left_boxes: torch.Tensor,
     right_boxes: torch.Tensor,

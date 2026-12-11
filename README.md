@@ -140,6 +140,17 @@ metrics, boundary F1, box/mask AP50, precision/recall, empty-frame false
 positives, and per-class metrics. Validation uses deterministic geometry;
 overlap compositing remains training-only.
 
+Base evaluation also reports `overlap_strata` for `overlapping`, `nonoverlapping`,
+and `empty` images, with image/target/prediction counts, box/mask AP50,
+precision/recall, and mask quality. A nonempty image is overlapping when any pair
+of ground-truth boxes has IoU strictly greater than `--overlap-iou-threshold`
+(default `0.0`: any positive intersection; touching edges do not count).
+For example, pass `--overlap-iou-threshold 0.1` to require stronger intersection.
+Single-tool images are nonoverlapping; `object_count_strata` still distinguishes
+single-tool and multi-tool performance. Box intersection is a proxy for occlusion,
+not proof of it. Metrics without supporting images or targets are `null` in the
+overlap groups. `--pr-output-dir` includes separate curves for groups with targets.
+
 The dataset builder keeps connected physical-tool and capture-session groups
 in one split, preventing rotation, setup, and background leakage. Only reviewed,
 exhaustively annotated images contribute background supervision.

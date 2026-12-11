@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, cast
 
@@ -16,7 +16,11 @@ from flowsis.artifacts import atomic_write_text
 from flowsis.base_checkpoint import load_base
 from flowsis.cli.common import dataset_from_args, ensure_split_exists
 from flowsis.cli.train.train_base import build_dataloader, build_dataset
-from flowsis.matching import center_to_corners, match_object_queries
+from flowsis.matching import (
+    box_overlap_stratum,
+    center_to_corners,
+    match_object_queries,
+)
 from flowsis.utils import build_autocast_context, get_device, set_seed
 
 
@@ -39,6 +43,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--detection-threshold", type=float)
     parser.add_argument("--mask-threshold", type=float, default=0.5)
+    parser.add_argument(
+        "--overlap-iou-threshold",
+        type=float,
+        default=0.0,
+        help="Group images as overlapping if any ground-truth box pair has IoU "
+        "strictly above this value (default: any positive intersection).",
+    )
     parser.add_argument(
         "--oracle-target-text",
         action="store_true",
@@ -217,6 +228,9 @@ def _greedy_ap_records(
 def evaluate_model_with_curves(
     model: Any, loader: Any, args: argparse.Namespace
 ) -> tuple[dict[str, Any], dict[str, dict[str, np.ndarray]]]:
+    overlap_threshold = getattr(args, "overlap_iou_threshold", 0.0)
+    if not 0.0 <= overlap_threshold <= 1.0:
+        raise ValueError("--overlap-iou-threshold must be between 0 and 1.")
     threshold = (
         model.detection_threshold
         if args.detection_threshold is None
@@ -231,6 +245,29 @@ def evaluate_model_with_curves(
     )
     box_records: list[tuple[float, bool]] = []
     mask_records: list[tuple[float, bool]] = []
+    strata = ("overlapping", "nonoverlapping", "empty")
+    overlap_values: dict[str, dict[str, list[float]]] = {
+        stratum: {
+            name: []
+            for name in (
+                "oracle_dice",
+                "oracle_iou",
+                "matched_dice",
+                "matched_iou",
+                "boundary_f1",
+                "union_dice",
+                "union_iou",
+            )
+        }
+        for stratum in strata
+    }
+    overlap_counts: dict[str, Counter[str]] = {stratum: Counter() for stratum in strata}
+    overlap_box_records: dict[str, list[tuple[float, bool]]] = {
+        stratum: [] for stratum in strata
+    }
+    overlap_mask_records: dict[str, list[tuple[float, bool]]] = {
+        stratum: [] for stratum in strata
+    }
     target_count = prediction_count = true_positive_count = 0
     empty_images = empty_false_positives = image_count = 0
     model.eval()
@@ -273,8 +310,17 @@ def evaluate_model_with_curves(
         image_object_counts = torch.bincount(
             object_images, minlength=batch["batch_size"]
         )
-        prediction_count += int(accepted.sum().item())
-        target_count += object_labels.numel()
+        images_to_evaluate = batch["batch_size"]
+        if args.max_images is not None:
+            images_to_evaluate = min(images_to_evaluate, args.max_images - image_count)
+        if images_to_evaluate <= 0:
+            break
+        image_strata = [
+            box_overlap_stratum(object_boxes[object_images == image], overlap_threshold)
+            for image in range(images_to_evaluate)
+        ]
+        prediction_count += int(accepted[:images_to_evaluate].sum().item())
+        target_count += int((object_images < images_to_evaluate).sum().item())
         if matches.numel():
             oracle_logits = output.mask_logits[object_images, matches]
             oracle_logits = F.interpolate(
@@ -285,6 +331,9 @@ def evaluate_model_with_curves(
             )[:, 0]
             for target_index in range(matches.numel()):
                 image = int(object_images[target_index].item())
+                if image >= images_to_evaluate:
+                    continue
+                overlap_stratum = image_strata[image]
                 query = int(matches[target_index].item())
                 target = target_masks[target_index]
                 oracle_prediction = (
@@ -304,6 +353,14 @@ def evaluate_model_with_curves(
                 values["matched_dice"].append(dice)
                 values["matched_iou"].append(iou)
                 values["boundary_f1"].append(boundary)
+                for name, value in (
+                    ("oracle_dice", oracle_dice),
+                    ("oracle_iou", oracle_iou),
+                    ("matched_dice", dice),
+                    ("matched_iou", iou),
+                    ("boundary_f1", boundary),
+                ):
+                    overlap_values[overlap_stratum][name].append(value)
                 per_class[label]["matched_dice"].append(dice)
                 per_class[label]["matched_iou"].append(iou)
                 count = int(image_object_counts[image].item())
@@ -318,22 +375,24 @@ def evaluate_model_with_curves(
                 )
                 if valid and box_overlap >= 0.5:
                     true_positive_count += 1
-        for image in range(batch["batch_size"]):
+                    overlap_counts[overlap_stratum]["true_positives"] += 1
+        for image in range(images_to_evaluate):
+            overlap_stratum = image_strata[image]
             target_indices = torch.nonzero(
                 object_images == image, as_tuple=False
             ).flatten()
             target_labels = object_labels[target_indices]
             target_box_values = object_boxes[target_indices]
             box_similarity = _box_iou(predicted_boxes[image], target_box_values)
-            box_records.extend(
-                _greedy_ap_records(
-                    scores[image],
-                    labels[image],
-                    box_similarity,
-                    target_labels,
-                    threshold=0.5,
-                )
+            image_box_records = _greedy_ap_records(
+                scores[image],
+                labels[image],
+                box_similarity,
+                target_labels,
+                threshold=0.5,
             )
+            box_records.extend(image_box_records)
+            overlap_box_records[overlap_stratum].extend(image_box_records)
             if target_indices.numel():
                 low_targets = F.interpolate(
                     target_masks[target_indices, None].float(),
@@ -355,15 +414,15 @@ def evaluate_model_with_curves(
                 mask_similarity = intersection / union.clamp_min(1.0)
             else:
                 mask_similarity = scores.new_empty((scores.shape[1], 0))
-            mask_records.extend(
-                _greedy_ap_records(
-                    scores[image],
-                    labels[image],
-                    mask_similarity,
-                    target_labels,
-                    threshold=0.5,
-                )
+            image_mask_records = _greedy_ap_records(
+                scores[image],
+                labels[image],
+                mask_similarity,
+                target_labels,
+                threshold=0.5,
             )
+            mask_records.extend(image_mask_records)
+            overlap_mask_records[overlap_stratum].extend(image_mask_records)
             accepted_queries = torch.nonzero(accepted[image], as_tuple=False).flatten()
             target_union = (
                 target_masks[target_indices].any(dim=0)
@@ -386,6 +445,13 @@ def evaluate_model_with_curves(
             union_dice, union_iou = _mask_metrics(union_prediction, target_union)
             values["union_dice"].append(union_dice)
             values["union_iou"].append(union_iou)
+            overlap_values[overlap_stratum]["union_dice"].append(union_dice)
+            overlap_values[overlap_stratum]["union_iou"].append(union_iou)
+            overlap_counts[overlap_stratum].update(
+                images=1,
+                targets=target_indices.numel(),
+                predictions=accepted_queries.numel(),
+            )
             object_count = target_indices.numel()
             stratum = (
                 "empty"
@@ -416,6 +482,53 @@ def evaluate_model_with_curves(
             "images": image_count,
             "targets": target_count,
             "predictions": prediction_count,
+            "overlap_iou_threshold": overlap_threshold,
+            "overlap_strata": {
+                stratum: {
+                    **{
+                        name: sum(metric) / len(metric) if metric else None
+                        for name, metric in overlap_values[stratum].items()
+                    },
+                    **{
+                        name: overlap_counts[stratum][name]
+                        for name in (
+                            "images",
+                            "targets",
+                            "predictions",
+                            "true_positives",
+                        )
+                    },
+                    "box_ap50": (
+                        _average_precision(
+                            overlap_box_records[stratum],
+                            overlap_counts[stratum]["targets"],
+                        )
+                        if overlap_counts[stratum]["targets"]
+                        else None
+                    ),
+                    "mask_ap50": (
+                        _average_precision(
+                            overlap_mask_records[stratum],
+                            overlap_counts[stratum]["targets"],
+                        )
+                        if overlap_counts[stratum]["targets"]
+                        else None
+                    ),
+                    "precision": (
+                        overlap_counts[stratum]["true_positives"]
+                        / max(overlap_counts[stratum]["predictions"], 1)
+                        if overlap_counts[stratum]["images"]
+                        else None
+                    ),
+                    "recall": (
+                        overlap_counts[stratum]["true_positives"]
+                        / overlap_counts[stratum]["targets"]
+                        if overlap_counts[stratum]["targets"]
+                        else None
+                    ),
+                }
+                for stratum in strata
+            },
             "per_class": {
                 model.label_names[label]: {
                     name: sum(metric) / max(len(metric), 1)
@@ -436,6 +549,15 @@ def evaluate_model_with_curves(
         "box AP50": _precision_recall_curve(box_records, target_count),
         "mask AP50": _precision_recall_curve(mask_records, target_count),
     }
+    for stratum in strata:
+        targets = overlap_counts[stratum]["targets"]
+        if targets:
+            curves[f"box AP50 ({stratum})"] = _precision_recall_curve(
+                overlap_box_records[stratum], targets
+            )
+            curves[f"mask AP50 ({stratum})"] = _precision_recall_curve(
+                overlap_mask_records[stratum], targets
+            )
     return summary, curves
 
 
@@ -473,13 +595,18 @@ def main() -> None:
     print(text, end="")
     atomic_write_text(args.output_path, text)
     if args.pr_output_dir is not None:
+        average_precision = {
+            "box AP50": summary["box_ap50"],
+            "mask AP50": summary["mask_ap50"],
+        }
+        for stratum, metrics in summary["overlap_strata"].items():
+            if metrics["targets"]:
+                average_precision[f"box AP50 ({stratum})"] = metrics["box_ap50"]
+                average_precision[f"mask AP50 ({stratum})"] = metrics["mask_ap50"]
         write_precision_recall_curves(
             args.pr_output_dir,
             curves,
-            {
-                "box AP50": summary["box_ap50"],
-                "mask AP50": summary["mask_ap50"],
-            },
+            average_precision,
         )
 
 

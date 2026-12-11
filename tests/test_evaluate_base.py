@@ -1,6 +1,18 @@
-import numpy as np
+"""Base evaluation regression tests."""
 
-from flowsis.cli.eval.evaluate_base import _precision_recall_curve
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from flowsis.cli.eval.evaluate_base import (
+    _precision_recall_curve,
+    evaluate_model_with_curves,
+    write_precision_recall_curves,
+)
+from flowsis.matching import box_overlap_stratum, corners_to_center
 
 
 def test_precision_recall_curve_ranks_predictions_by_score() -> None:
@@ -12,3 +24,160 @@ def test_precision_recall_curve_ranks_predictions_by_score() -> None:
     np.testing.assert_allclose(curve["scores"], [0.9, 0.8, 0.7])
     np.testing.assert_allclose(curve["recall"], [0.5, 0.5, 1.0])
     np.testing.assert_allclose(curve["precision"], [1.0, 0.5, 2.0 / 3.0])
+
+
+@pytest.mark.parametrize(
+    ("boxes", "threshold", "expected"),
+    [
+        ([], 0.0, "empty"),
+        ([[0, 0, 1, 1]], 0.0, "nonoverlapping"),
+        ([[0, 0, 0.5, 1], [0.5, 0, 1, 1]], 0.0, "nonoverlapping"),
+        ([[0, 0, 0.5, 0.5], [0.75, 0.75, 1, 1]], 0.0, "nonoverlapping"),
+        ([[0, 0, 1, 1], [0, 0, 0.5, 0.5]], 0.0, "overlapping"),
+        ([[0, 0, 1, 1], [0, 0, 0.5, 0.5]], 0.25, "nonoverlapping"),
+        ([[0, 0, 1, 1], [0, 0, 0.5, 0.5]], 0.24, "overlapping"),
+        ([[0, 0, 0, 0], [0, 0, 0, 0]], 0.0, "nonoverlapping"),
+    ],
+)
+def test_overlap_groups_use_distinct_box_pairs(boxes, threshold, expected):
+    assert (
+        box_overlap_stratum(torch.tensor(boxes).reshape(-1, 4), threshold) == expected
+    )
+
+
+@pytest.fixture
+def evaluation_case():
+    boxes = torch.tensor(
+        [
+            [0, 0, 0.75, 0.75],
+            [0.25, 0.25, 1, 1],
+            [0, 0, 0.25, 0.25],
+            [0.75, 0.75, 1, 1],
+            [0.25, 0.25, 0.75, 0.75],
+        ]
+    )
+    masks = torch.zeros(5, 8, 8)
+    for index, box in enumerate(boxes):
+        x0, y0, x1, y1 = (box * 8).int().tolist()
+        masks[index, y0:y1, x0:x1] = 1
+    object_images = torch.tensor([0, 0, 1, 1, 2])
+    query_boxes = torch.zeros(4, 2, 4)
+    query_boxes[0] = corners_to_center(boxes[:2])
+    query_boxes[1] = corners_to_center(boxes[2:4])
+    query_boxes[2, 0] = corners_to_center(boxes[4])
+    logits = torch.full((4, 2, 2), -8.0)
+    logits[0, :, 0] = torch.tensor([8.0, 7.0])
+    logits[1, :, 1] = torch.tensor([6.0, 5.0])  # Incorrect classes only here.
+    logits[2:, 0, 0] = 4.0  # Includes one empty-image false positive.
+    mask_logits = torch.full((4, 2, 8, 8), -8.0)
+    mask_logits[0] = masks[:2] * 16 - 8
+    mask_logits[1] = masks[2:4] * 16 - 8
+    mask_logits[2, 0] = masks[4] * 16 - 8
+    detector_output = SimpleNamespace(query_logits=logits, query_boxes=query_boxes)
+    model = SimpleNamespace(
+        device=torch.device("cpu"),
+        detection_threshold=0.5,
+        label_names=("tool", "other"),
+        eval=lambda: None,
+        detector_autocast_context=nullcontext,
+        detector=SimpleNamespace(
+            preprocess=lambda *a, **kw: {"pixel_values": torch.zeros(4, 3, 8, 8)},
+            forward_features=lambda *a, **kw: detector_output,
+        ),
+        head=lambda *a, **kw: SimpleNamespace(
+            detector=detector_output, mask_logits=mask_logits
+        ),
+    )
+    batch = {
+        "images": [None] * 4,
+        "batch_size": 4,
+        "object_image_indices": object_images,
+        "object_labels": torch.zeros(5, dtype=torch.long),
+        "object_boxes": boxes,
+        "target_masks": masks,
+    }
+    args = SimpleNamespace(
+        detection_threshold=None,
+        mask_threshold=0.5,
+        amp=False,
+        max_images=None,
+        overlap_iou_threshold=0.0,
+    )
+    return model, [batch], args
+
+
+def test_evaluation_separates_overlap_metrics_and_keeps_overall(
+    evaluation_case, tmp_path
+):
+    summary, curves = evaluate_model_with_curves(*evaluation_case)
+    overlap = summary["overlap_strata"]["overlapping"]
+    separate = summary["overlap_strata"]["nonoverlapping"]
+    empty = summary["overlap_strata"]["empty"]
+    assert (overlap["images"], overlap["targets"], overlap["predictions"]) == (1, 2, 2)
+    assert (separate["images"], separate["targets"], separate["predictions"]) == (
+        2,
+        3,
+        3,
+    )
+    assert (empty["images"], empty["targets"], empty["predictions"]) == (1, 0, 1)
+    for name in ("box_ap50", "mask_ap50", "matched_dice", "precision", "recall"):
+        assert overlap[name] == pytest.approx(1.0)
+        # Two higher-scored false positives precede the only correct prediction.
+        expected = 1 / 9 if name in ("box_ap50", "mask_ap50") else 1 / 3
+        assert separate[name] == pytest.approx(expected)
+    assert separate["oracle_dice"] == pytest.approx(1.0)
+    assert empty["box_ap50"] is None
+    assert empty["mask_ap50"] is None
+    assert empty["matched_dice"] is None
+    assert empty["precision"] == 0.0
+    assert (summary["images"], summary["targets"], summary["predictions"]) == (4, 5, 6)
+    assert summary["matched_dice"] == pytest.approx(3 / 5)
+    assert summary["precision"] == pytest.approx(3 / 6)
+    assert summary["recall"] == pytest.approx(3 / 5)
+    assert summary["box_ap50"] == pytest.approx((1 + 1 + 3 / 5) / 5)
+    assert summary["false_positives_per_empty_image"] == 1
+    assert "box AP50 (overlapping)" in curves
+    assert "mask AP50 (nonoverlapping)" in curves
+    average_precision = {
+        "box AP50": summary["box_ap50"],
+        "mask AP50": summary["mask_ap50"],
+    }
+    for stratum in ("overlapping", "nonoverlapping"):
+        for metric in ("box", "mask"):
+            average_precision[f"{metric} AP50 ({stratum})"] = summary["overlap_strata"][
+                stratum
+            ][f"{metric}_ap50"]
+    write_precision_recall_curves(tmp_path, curves, average_precision)
+    assert "box AP50 (overlapping)" in (tmp_path / "precision_recall.csv").read_text()
+    assert (tmp_path / "precision_recall.png").stat().st_size > 0
+
+
+def test_evaluation_respects_max_images_within_batch(evaluation_case):
+    model, loader, args = evaluation_case
+    args.max_images = 1
+    summary, curves = evaluate_model_with_curves(model, loader, args)
+    assert (summary["images"], summary["targets"], summary["predictions"]) == (1, 2, 2)
+    assert summary["matched_dice"] == 1.0
+    assert summary["box_ap50"] == 1.0
+    assert summary["overlap_strata"]["nonoverlapping"]["images"] == 0
+    assert summary["overlap_strata"]["nonoverlapping"]["precision"] is None
+    assert "box AP50 (nonoverlapping)" not in curves
+
+
+def test_overlap_threshold_changes_group_without_changing_overall(evaluation_case):
+    model, loader, args = evaluation_case
+    args.overlap_iou_threshold = 0.5
+    summary, _ = evaluate_model_with_curves(model, loader, args)
+    assert summary["overlap_iou_threshold"] == 0.5
+    assert summary["overlap_strata"]["overlapping"]["images"] == 0
+    assert summary["overlap_strata"]["overlapping"]["box_ap50"] is None
+    assert summary["overlap_strata"]["nonoverlapping"]["targets"] == 5
+    assert summary["matched_dice"] == pytest.approx(3 / 5)
+
+
+@pytest.mark.parametrize("threshold", [-0.1, 1.1, float("nan")])
+def test_invalid_overlap_threshold_is_rejected(evaluation_case, threshold):
+    model, loader, args = evaluation_case
+    args.overlap_iou_threshold = threshold
+    with pytest.raises(ValueError, match="overlap-iou-threshold"):
+        evaluate_model_with_curves(model, loader, args)
