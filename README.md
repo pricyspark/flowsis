@@ -33,21 +33,21 @@ November 2026 snapshots. The [temporal smoke script](experiments/smoke_temporal.
 also targets that older coarse export, including its four-video validation check;
 verify the documented dataset context before adapting those examples.
 
-Build the reviewed Arrow dataset, generate and review its three-prompt SigLIP2
-suite, and then train or select a detector checkpoint. Every detector class
-receives the same number of `[P,768]` prompt vectors.
+Export the reviewed Arrow dataset from `flowsis-data`, generate and review its
+three-prompt SigLIP2 suite, then train or select a detector checkpoint. Every
+detector class receives the same number of `[P,768]` prompt vectors.
 
 ```bash
-flowsis-build-annotated-dataset
-flowsis-author-text-prompts
+dataset_path=../flowsis-data/exports/combined-dataset
+flowsis-author-text-prompts --dataset-path "$dataset_path"
 # Review/edit data/text_prompts.json before embedding it.
-flowsis-embed-text-prompts
-flowsis-train-detector --detector dfine
+flowsis-embed-text-prompts --dataset-path "$dataset_path"
+flowsis-train-detector --detector dfine --dataset-path "$dataset_path"
 
 flowsis-train-base \
   --detector-model outputs/detectors/dfine/final \
   --text-embeddings-dir data/text-embeddings \
-  --dataset-path data/segmentation-dataset \
+  --dataset-path "$dataset_path" \
   --train-stages head:5,neck:3,all:2 \
   --output-dir outputs/base
 ```
@@ -163,7 +163,7 @@ For data prepared in the neighboring `flowsis-data` repository, use its combined
 export for both base and temporal stages. See
 [shared dataset loading](docs/shared_dataset.md) for commands, sampling, and splits.
 
-The reviewed image/video annotation and training workflow is documented in
+Annotation and review happen in `flowsis-data`. See the legacy import and training notes in
 [docs/annotation_and_temporal_training.md](docs/annotation_and_temporal_training.md).
 
 See [docs/end_to_end_architecture.md](docs/end_to_end_architecture.md) for tensor

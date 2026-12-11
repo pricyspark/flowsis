@@ -1,69 +1,8 @@
-# Annotation and temporal training
+# Reviewed data and temporal training
 
-`image_manifest.csv` remains the immutable capture-level source of truth. The
-annotation command only appends `Image ID` and `Capture Session ID`; object
-annotations are written to `image_object_manifest.csv`. Use one object manifest
-for single-tool and future multi-tool captures.
-
-The initial capture-session IDs are deterministic time/device suggestions, not
-ground truth. Review them against the actual operator, camera, physical setup,
-and background before building splits. A train/validation/test build fails
-instead of leaking when fewer than three disconnected capture/tool groups are
-available.
-
-```bash
-# Current single-tool images
-flowsis-annotate images
-
-# More specific alternative: e.g. "iris scissors" instead of "scissors"
-flowsis-annotate images --image-prompt name-and-class
-
-# Future cluttered images: broad discovery followed by canonical prompts
-flowsis-annotate images \
-  --discovery-prompt "surgical instruments" \
-  --canonical-prompt "needle driver" \
-  --canonical-prompt "forceps"
-
-# A dense video segment; repeat per prompt when necessary
-flowsis-annotate videos \
-  --prompt "needle driver" \
-  --video-id VIDEO_ID \
-  --start-frame 0 --end-frame 600
-```
-
-Image annotation uses two SAM3 passes by default: a full-image prediction locates
-the tool, then a crop of the original image is segmented with the same prompt.
-The crop includes padding equal to 20% of the tool box's longest dimension on
-each side. Refined masks are placed back in original-image coordinates for
-review and saving. This also applies to interactive re-prompts. Refinement adds
-one inference pass for eligible images; use `--no-refine-crop` to disable it.
-For datasets with one tool per image, run `flowsis-annotate images --single-tool`.
-This merges masks from each prompt in both passes, so open scissors split into
-two predictions are reviewed and saved as one object. The displayed score is
-the highest component score, not a separate confidence estimate for the union.
-The flag also applies to re-prompts and works with `--no-refine-crop`.
-Leave it off for images with multiple tools to keep instances separate.
-
-Images without exactly one candidate after merging (if enabled) and deduplication,
-or whose padded crop
-covers the full image, skip refinement. An empty or ambiguous crop prediction,
-or a mask touching an interior crop edge, falls back to the first-pass result.
-
-Image annotation prompts SAM3 with the row's coarse `Tool Class` by default,
-giving prompts such as `scissors`. The optional `--image-prompt
-name-and-class` mode combines the canonical fine name and class, such as `iris
-scissors`. Regardless of prompt style, accepted records retain the original
-fine `Tool Name` and coarse `Tool Class` separately.
-
-Review decisions are appended immediately to JSONL, so interruption and resume
-are safe. `a` accepts selected candidates, `e` records an authoritative empty
-frame, `i INDICES` marks unassignable fragments as ignore regions, `r` rejects,
-`s` leaves work pending, `p TEXT` reruns a prompt, and `v STATE [INDICES]` sets
-per-instance visibility. Video review additionally supports
-`o INDICES`, which retains known track identities as fully occluded without a
-positive mask. Accepted frames store one compressed, bit-packed NPZ bundle; its
-first dimension is aligned by explicit instance/track IDs. An optional packed
-ignore region represents visible but unassignable fragments.
+Collect and review annotations in the neighboring `flowsis-data` repository.
+Use its reviewed export with the [shared dataset workflow](shared_dataset.md).
+The FlowSIS dataset builders below import legacy reviewed manifests.
 
 Frames with ignore regions remain available to temporal mask training, whose
 pixel loss masks those regions. They are excluded from base detector training
@@ -78,10 +17,6 @@ The visibility contract is:
 - `severe`: the neighboring track establishes identity; temporal mask loss is
   valid, but current-frame base/class losses are disabled.
 - `occluded`: keep the track with visibility false and no positive mask.
-
-Do not label hidden geometry. Unknown visible fragments belong in the ignore
-region, not background. Do not create a miscellaneous class for a known but
-occluded tool.
 
 Build separate Arrow datasets after review:
 

@@ -13,12 +13,7 @@ from .prompts import (
 from .annotations import (
     CAPTURE_SESSION_FIELD,
     IMAGE_ID_FIELD,
-    IMAGE_OBJECT_FIELDS,
-    VIDEO_MANIFEST_FIELDS,
-    VIDEO_OBJECT_FIELDS,
     canonical_tool_label,
-    extend_image_manifest,
-    load_taxonomy_aliases,
     normalize_tool_name,
 )
 from .masks import MaskBundle, load_mask_bundle, save_mask_bundle
@@ -41,13 +36,8 @@ __all__ = [
     "validate_prompt_suite",
     "CAPTURE_SESSION_FIELD",
     "IMAGE_ID_FIELD",
-    "IMAGE_OBJECT_FIELDS",
-    "VIDEO_MANIFEST_FIELDS",
-    "VIDEO_OBJECT_FIELDS",
     "canonical_tool_label",
     "MaskBundle",
-    "extend_image_manifest",
-    "load_taxonomy_aliases",
     "normalize_tool_name",
     "load_mask_bundle",
     "save_mask_bundle",
