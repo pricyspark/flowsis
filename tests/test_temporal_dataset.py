@@ -80,6 +80,15 @@ def test_clip_dataset_retains_track_identity_through_occlusion(tmp_path: Path) -
     batch = collate_temporal_clips([item, item])
     assert batch["masks"].shape == (2, 3, 1, 8, 8)
 
+    native = TemporalClipDataset(
+        rows, image_size=4, training=False, frame_loader=frames, native_masks=True
+    )[ClipSpec("v", 0, 3, 1)]
+    assert native["frames"].shape[-2:] == (4, 4)
+    assert native["masks"].dtype == torch.bool
+    torch.testing.assert_close(
+        native["masks"][0, 0], torch.from_numpy(mask[:, 1:9].copy())
+    )
+
 
 def test_temporal_splits_keep_shared_sessions_and_tools_together() -> None:
     rows = [

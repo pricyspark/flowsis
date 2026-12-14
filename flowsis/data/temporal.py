@@ -270,12 +270,14 @@ class TemporalClipDataset(Dataset[dict[str, Any]]):
         image_size: int,
         training: bool,
         frame_loader: Any = _read_video_frames,
+        native_masks: bool = False,
     ) -> None:
         if image_size <= 0:
             raise ValueError("Image size must be positive.")
         self.image_size = image_size
         self.training = training
         self.frame_loader = frame_loader
+        self.native_masks = native_masks
         self.rows: dict[tuple[str, int], Mapping[str, Any]] = {}
         self.video_paths: dict[str, Path] = {}
         self.frame_indices: dict[str, list[int]] = defaultdict(list)
@@ -351,9 +353,10 @@ class TemporalClipDataset(Dataset[dict[str, Any]]):
         )
         track_index = {track_id: index for index, track_id in enumerate(track_ids)}
         track_count = len(track_ids)
+        mask_size = side if self.native_masks else self.image_size
         masks = torch.zeros(
-            (spec.length, track_count, self.image_size, self.image_size),
-            dtype=torch.float32,
+            (spec.length, track_count, mask_size, mask_size),
+            dtype=torch.bool if self.native_masks else torch.float32,
         )
         boxes = torch.zeros((spec.length, track_count, 4), dtype=torch.float32)
         labels = torch.full((spec.length, track_count), -1, dtype=torch.long)
@@ -363,10 +366,23 @@ class TemporalClipDataset(Dataset[dict[str, Any]]):
         visible = torch.zeros_like(mask_valid)
         confidence = torch.ones((spec.length, track_count), dtype=torch.float32)
         preferred = torch.zeros_like(mask_valid)
-        ignore = torch.zeros(
-            (spec.length, self.image_size, self.image_size), dtype=torch.bool
-        )
+        ignore = torch.zeros((spec.length, mask_size, mask_size), dtype=torch.bool)
         bundle_cache: dict[Path, MaskBundle] = {}
+
+        def prepare_mask(mask: np.ndarray, path: Path) -> torch.Tensor:
+            if self.native_masks and mask.shape != (height, width):
+                raise ValueError(
+                    f"Mask in {path} has shape {mask.shape}, expected source frame shape {(height, width)}."
+                )
+            cropped = np.ascontiguousarray(mask[top : top + side, left : left + side])
+            result = torch.from_numpy(cropped)
+            if not self.native_masks:
+                result = F.interpolate(
+                    result[None, None].float(),
+                    size=(mask_size, mask_size),
+                    mode="nearest",
+                )[0, 0]
+            return result.flip(-1) if flip else result
 
         for timestamp, row in enumerate(rows):
             bundle_path = Path(str(row.get("mask_bundle_path", ""))).expanduser()
@@ -375,17 +391,7 @@ class TemporalClipDataset(Dataset[dict[str, Any]]):
                     bundle_cache[bundle_path] = load_mask_bundle(bundle_path)
                 bundle = bundle_cache[bundle_path]
                 if bundle.ignore is not None:
-                    cropped_ignore = np.ascontiguousarray(
-                        bundle.ignore[top : top + side, left : left + side]
-                    )
-                    ignore_tensor = F.interpolate(
-                        torch.from_numpy(cropped_ignore)[None, None].float(),
-                        size=(self.image_size, self.image_size),
-                        mode="nearest",
-                    )[0, 0].bool()
-                    ignore[timestamp] = (
-                        ignore_tensor.flip(-1) if flip else ignore_tensor
-                    )
+                    ignore[timestamp] = prepare_mask(bundle.ignore, bundle_path)
             for obj in row.get("objects", []):
                 index = track_index[str(obj["track_id"])]
                 labels[timestamp, index] = int(obj.get("category", -1))
@@ -407,15 +413,7 @@ class TemporalClipDataset(Dataset[dict[str, Any]]):
                     bundle_cache[path] = load_mask_bundle(path)
                 bundle = bundle_cache[path]
                 mask = bundle.masks[int(obj["mask_index"])]
-                cropped = np.ascontiguousarray(
-                    mask[top : top + side, left : left + side]
-                )
-                tensor = F.interpolate(
-                    torch.from_numpy(cropped)[None, None].float(),
-                    size=(self.image_size, self.image_size),
-                    mode="nearest",
-                )[0, 0]
-                masks[timestamp, index] = tensor.flip(-1) if flip else tensor
+                masks[timestamp, index] = prepare_mask(mask, path)
 
         return {
             "frames": torch.stack(frames),
