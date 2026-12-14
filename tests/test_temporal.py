@@ -94,6 +94,37 @@ def test_invalid_warp_falls_back_to_base_at_initialization() -> None:
     torch.testing.assert_close(output.final_logits, base_logits)
 
 
+def test_current_frame_control_learns_and_round_trips(tmp_path) -> None:
+    settings = dict(channels=(8,), feature_channels=2, context_channels=2)
+    torch.manual_seed(42)
+    recurrent = TemporalRefinementBranch(**settings)
+    torch.manual_seed(42)
+    current = TemporalRefinementBranch(**settings, current_frame_only=True)
+    for name, value in recurrent.state_dict().items():
+        torch.testing.assert_close(current.state_dict()[name], value)
+    frame = torch.rand(2, 3, 8, 8)
+    logits = torch.randn(2, 1, 8, 8)
+    inputs = dict(
+        current_features=torch.rand(2, 2, 8, 8),
+        observation_valid=torch.tensor([True, False]),
+        observation_score=torch.tensor([0.9, 0.0]),
+    )
+    output, visibility = current.refine_current(frame, logits, **inputs)
+    torch.testing.assert_close(output[0], logits[0])
+    torch.testing.assert_close(output[1], torch.full_like(logits[1], -4.0))
+    (output.square().mean() + visibility.mean()).backward()
+    assert current.residual_head.weight.grad.abs().sum() > 0
+    assert current.hidden_candidate.weight.grad is None
+    with torch.no_grad():
+        current.residual_head.weight.add_(current.residual_head.weight.grad)
+    reloaded = load_temporal_checkpoint(save_temporal_checkpoint(current, tmp_path))
+    assert reloaded.current_frame_only
+    torch.testing.assert_close(
+        reloaded.refine_current(frame, logits, **inputs),
+        current.refine_current(frame, logits, **inputs),
+    )
+
+
 def test_initial_refiner_is_exact_base_identity_with_features_and_hidden() -> None:
     branch = TemporalRefinementBranch(
         channels=(8, 16), feature_channels=6, context_channels=4, hidden_channels=5

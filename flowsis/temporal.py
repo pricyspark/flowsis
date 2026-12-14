@@ -147,6 +147,7 @@ class TemporalRefinementBranch(nn.Module):
         residual_gate_bias: float = -2.0,
         use_history_gate: bool = False,
         runtime_observation_scores: bool = False,
+        current_frame_only: bool = False,
     ) -> None:
         super().__init__()
         if not channels or any(channel <= 0 for channel in channels):
@@ -155,6 +156,8 @@ class TemporalRefinementBranch(nn.Module):
             raise ValueError("residual_limit must be positive.")
         if feature_channels < 0:
             raise ValueError("feature_channels cannot be negative.")
+        if current_frame_only and use_history_gate:
+            raise ValueError("A current-frame refiner cannot use a history gate.")
 
         self.residual_limit = float(residual_limit)
         self.channels = tuple(channels)
@@ -162,6 +165,7 @@ class TemporalRefinementBranch(nn.Module):
         self.context_channels = int(context_channels)
         self.hidden_channels = int(hidden_channels)
         self.runtime_observation_scores = runtime_observation_scores
+        self.current_frame_only = current_frame_only
         self.bypass_history_gate = False
         self.feature_projection = (
             nn.Conv2d(feature_channels, context_channels, kernel_size=1)
@@ -304,6 +308,72 @@ class TemporalRefinementBranch(nn.Module):
         )
         return features, photometric_residual
 
+    def _decode(self, inputs: torch.Tensor) -> torch.Tensor:
+        skips: list[torch.Tensor] = []
+        features = inputs
+        for block in self.encoder:
+            features = block(features)
+            skips.append(features)
+        for block, skip in zip(self.decoder, reversed(skips[:-1]), strict=True):
+            features = F.interpolate(
+                features, size=skip.shape[-2:], mode="bilinear", align_corners=False
+            )
+            features = block(torch.cat((features, skip), dim=1))
+        return features
+
+    def refine_current(
+        self,
+        frame: torch.Tensor,
+        logits: torch.Tensor,
+        *,
+        current_features: torch.Tensor | None = None,
+        observation_valid: torch.Tensor,
+        observation_score: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Use only current inputs while retaining the recurrent head's correction capacity."""
+        size = logits.shape[-2:]
+        observed = observation_valid.reshape(-1, 1, 1, 1).expand_as(logits)
+        score = observation_score.reshape(-1, 1, 1, 1).expand_as(logits)
+        current = torch.where(
+            observed.bool(), logits, self.missing_base_logit.to(logits.dtype)
+        )
+        rgb = F.interpolate(frame, size=size, mode="bilinear", align_corners=False)
+        # Keep the same channel slots and shared-weight initialization. Zero
+        # slots are previous RGB, warp cues, propagated logits, recurrent
+        # state, class agreement, stride, and previous feature context.
+        parts = [
+            rgb,
+            logits.new_zeros((logits.shape[0], 7, *size)),
+            torch.tanh(current / 5.0),
+            logits.new_zeros((logits.shape[0], 3 + self.hidden_channels, *size)),
+            observed.to(logits.dtype),
+            score.to(logits.dtype),
+            logits.new_zeros((logits.shape[0], 2, *size)),
+        ]
+        if self.feature_projection is not None:
+            if current_features is None:
+                raise ValueError("The current-frame refiner requires base features.")
+            context = self.feature_projection(
+                F.interpolate(
+                    current_features, size=size, mode="bilinear", align_corners=False
+                )
+            )
+            parts.extend(
+                (
+                    context,
+                    context.new_zeros(
+                        (logits.shape[0], 2 * self.context_channels, *size)
+                    ),
+                )
+            )
+        features = self._decode(torch.cat(parts, dim=1))
+        gate = self.gate_head(features)[:, 1:].sigmoid()
+        residual = self.residual_limit * torch.tanh(self.residual_head(features))
+        return (
+            current + self.residual_strength * gate * residual,
+            self.visibility_head(features.mean(dim=(-2, -1))),
+        )
+
     def forward(
         self,
         current_frame: torch.Tensor,
@@ -322,6 +392,8 @@ class TemporalRefinementBranch(nn.Module):
         history_age: torch.Tensor | None = None,
         aligned_history_logits: torch.Tensor | None = None,
     ) -> TemporalOutput:
+        if self.current_frame_only:
+            raise ValueError("Use refine_current for a current-frame-only checkpoint.")
         self._validate_inputs(
             current_frame,
             previous_frame,
@@ -444,20 +516,7 @@ class TemporalRefinementBranch(nn.Module):
                 ]
             )
 
-        skips: list[torch.Tensor] = []
-        features = torch.cat(parts, dim=1)
-        for block in self.encoder:
-            features = block(features)
-            skips.append(features)
-        for block, skip in zip(self.decoder, reversed(skips[:-1]), strict=True):
-            features = F.interpolate(
-                features,
-                size=skip.shape[-2:],
-                mode="bilinear",
-                align_corners=False,
-            )
-            features = block(torch.cat((features, skip), dim=1))
-
+        features = self._decode(torch.cat(parts, dim=1))
         gate_logits = self.gate_head(features)
         propagation_gate = gate_logits[:, :1].sigmoid() * validity
         history_reliability = None

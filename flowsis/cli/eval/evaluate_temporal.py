@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import statistics
+import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -17,6 +18,7 @@ import torch.nn.functional as F
 
 from flowsis.base import FlowSISBase
 from flowsis.base_checkpoint import load_base
+from flowsis.cli.eval.profile_base import synchronize
 from flowsis.cli.eval.temporal_candidate_audit import CandidateAudit
 from flowsis.cli.train.train_temporal import (
     _base_sequence,
@@ -180,6 +182,7 @@ def oracle_clip(
     spec: ClipSpec,
     *,
     overlap_iou_threshold: float = 0.0,
+    observed_only: bool = False,
 ) -> list[FrameMetric]:
     """GT query/track matching isolates refinement from runtime association."""
     batch = collate_temporal_clips([sample])
@@ -213,6 +216,14 @@ def oracle_clip(
                 (track_count, temporal.hidden_channels, *logits.shape[-2:])
             )
             previous_classes = classes
+        elif temporal.current_frame_only:
+            refined, _ = temporal.refine_current(
+                frames[:, position].expand(track_count, -1, -1, -1),
+                logits,
+                current_features=features,
+                observation_valid=observed,
+                observation_score=scores,
+            )
         else:
             assert previous_classes is not None and previous_logits is not None
             assert previous_hidden is not None and previous_features is not None
@@ -245,6 +256,7 @@ def oracle_clip(
             if (
                 not batch["mask_valid"][0, position, track]
                 or not (target.bool() & ~ignore.bool()).any()
+                or (observed_only and (position == 0 or not observed[track]))
             ):
                 continue
             rows.append(
@@ -278,6 +290,7 @@ def runtime_clip(
     image_paths: Sequence[str] | None = None,
     overlap_iou_threshold: float = 0.0,
     candidate_audit: CandidateAudit | None = None,
+    timings: dict[str, list[float]] | None = None,
 ) -> list[FrameMetric]:
     """Compare stateless top-score base selection with actual temporal selection."""
     model.reset()
@@ -286,12 +299,23 @@ def runtime_clip(
     for position, rgb in enumerate(sample["frames"]):
         bgr = (rgb.permute(1, 2, 0).numpy()[..., ::-1] * 255).round().astype(np.uint8)
         bgr = np.ascontiguousarray(bgr)
+        if timings is not None:
+            synchronize(model.device)
+            started = time.perf_counter()
         prediction = model.base.infer_frame(bgr).instances
+        if timings is not None:
+            synchronize(model.device)
+            now = time.perf_counter()
+            timings["base"].append(1000 * (now - started))
+            started = now
         refined = (
             model.infer_frame(bgr, capture_candidates=True)
             if candidate_audit is not None
             else model.infer_frame(bgr)
         )  # Ground truth is used only after inference.
+        if timings is not None:
+            synchronize(model.device)
+            timings["tracked"].append(1000 * (time.perf_counter() - started))
         valid = sample["mask_valid"][position] & sample["visible"][position]
         targets = torch.nonzero(valid, as_tuple=False).flatten()
         annotated_empty = bool(background_valid and background_valid[position])
@@ -594,9 +618,17 @@ def main() -> None:
     )
     parser.add_argument("--probe-warmup", type=int, default=3)
     parser.add_argument("--probe-gap", type=int, default=2)
+    parser.add_argument("--probe-window-gap", type=int)
+    parser.add_argument("--probe-current-frame-model", type=Path)
     parser.add_argument("--probe-recovery", type=int, default=5)
     parser.add_argument("--skip-initial-refinement", action="store_true")
     parser.add_argument("--identity-refinement", action="store_true")
+    parser.add_argument(
+        "--oracle-observed-only",
+        action="store_true",
+        help="Score only GT-matched observations after the interval start in oracle mode.",
+    )
+    parser.add_argument("--measure-latency", action="store_true")
     parser.add_argument("--max-videos", type=int)
     parser.add_argument("--max-frames-per-video", type=int)
     parser.add_argument(
@@ -630,14 +662,20 @@ def main() -> None:
             parser.error(
                 "The probe needs at least two warm-up frames and positive gap and recovery lengths."
             )
+        window_gap = (
+            args.probe_gap if args.probe_window_gap is None else args.probe_window_gap
+        )
+        if window_gap < args.probe_gap:
+            parser.error("--probe-window-gap must be at least --probe-gap.")
         if (
             args.clip_length
-            and args.clip_length
-            < args.probe_warmup + args.probe_gap + args.probe_recovery
+            and args.clip_length < args.probe_warmup + window_gap + args.probe_recovery
         ):
             parser.error(
                 "--clip-length must fit the probe warm-up, gap, and recovery windows."
             )
+    elif args.probe_window_gap is not None or args.probe_current_frame_model:
+        parser.error("Probe reference and window options require --state-reset-probe.")
     if not 0.0 <= args.overlap_iou_threshold <= 1.0:
         parser.error("--overlap-iou-threshold must be between 0 and 1.")
     if args.mode != "base" and not args.temporal_model:
@@ -690,6 +728,8 @@ def main() -> None:
             .eval()
         )
         temporal = load_temporal_checkpoint(args.temporal_model, device=args.device)
+        if args.state_reset_probe and getattr(temporal, "current_frame_only", False):
+            parser.error("The state-reset probe requires a recurrent checkpoint.")
         if args.bypass_history_gate:
             if temporal.history_gate is None:
                 parser.error(
@@ -713,11 +753,31 @@ def main() -> None:
                 "skip_initial_refinement": args.skip_initial_refinement,
             }
         if not args.state_reset_probe:
+            if args.identity_refinement and not (
+                args.candidate_audit
+                or args.association_benchmark
+                or args.skip_initial_refinement
+            ):
+                options["identity_refinement"] = True
             runtime = FlowSISTemporal(base, flow, temporal, **options)
     if args.state_reset_probe:
         from flowsis.cli.eval.temporal_state_probe import probe_clip, write_probe
 
         assert flow is not None and temporal is not None
+        current = None
+        if args.probe_current_frame_model:
+            current = load_temporal_checkpoint(
+                args.probe_current_frame_model, device=args.device
+            )
+            if (
+                not current.current_frame_only
+                or current.feature_channels != temporal.feature_channels
+                or current.runtime_observation_scores
+                != temporal.runtime_observation_scores
+            ):
+                parser.error(
+                    "Use a current-frame checkpoint with matching features and score inputs."
+                )
         probe_rows = []
         for spec in specs:
             sample = cast(ClipSample, dataset[spec])
@@ -732,12 +792,17 @@ def main() -> None:
                     warmup=args.probe_warmup,
                     gap=args.probe_gap,
                     recovery=args.probe_recovery,
+                    window_gap=args.probe_window_gap,
+                    current=current,
                 )
             )
         write_probe(
             args.output_dir,
             probe_rows,
-            config={**vars(args), "output_dir": str(args.output_dir)},
+            config={
+                key: str(value) if isinstance(value, Path) else value
+                for key, value in vars(args).items()
+            },
             clips=len(specs),
         )
         print(
@@ -745,6 +810,9 @@ def main() -> None:
         )
         return
     diagnostics: list[dict[str, object]] = []
+    timings: dict[str, list[float]] | None = (
+        {"base": [], "tracked": []} if args.measure_latency else None
+    )
     rows: list[FrameMetric] = []
     candidate_audit = (
         CandidateAudit(args.candidate_min_dice, association=args.association_benchmark)
@@ -766,6 +834,7 @@ def main() -> None:
                     sample,
                     spec,
                     overlap_iou_threshold=args.overlap_iou_threshold,
+                    observed_only=args.oracle_observed_only,
                 )
             )
         if args.mode in ("both", "runtime"):
@@ -788,6 +857,7 @@ def main() -> None:
                     ],
                     overlap_iou_threshold=args.overlap_iou_threshold,
                     candidate_audit=candidate_audit,
+                    timings=timings,
                 )
             )
         if args.mode == "base":
@@ -848,6 +918,17 @@ def main() -> None:
             ),
         },
         "metrics": metrics_by_mode,
+        **(
+            {
+                "inference_median_ms": {
+                    name: statistics.median(values[10:] or values)
+                    for name, values in timings.items()
+                    if values
+                }
+            }
+            if timings is not None
+            else {}
+        ),
         "notes": [
             "Paired comparisons on identical frames; state resets at each disjoint clip/interval boundary.",
             "Oracle mode uses GT matching and seeds frame 0 from base logits without refinement.",

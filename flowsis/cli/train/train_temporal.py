@@ -219,7 +219,7 @@ def _observation_corruption(
 
 def temporal_objective(
     temporal: TemporalRefinementBranch,
-    flow_estimator: torch.nn.Module,
+    flow_estimator: torch.nn.Module | None,
     frames: torch.Tensor,
     base_output: Any,
     batch: Mapping[str, Any],
@@ -293,9 +293,6 @@ def temporal_objective(
     mask_logits: list[torch.Tensor] = []
     visibility_logits: list[torch.Tensor] = []
     for timestamp in range(1, length):
-        with torch.no_grad():
-            flow = flow_estimator(frames[:, timestamp], frames[:, timestamp - 1])
-        flow = resize_flow(flow, output_size)
         if warp_probability:
             assert corruption_rng is not None
             corrupted = (
@@ -304,6 +301,30 @@ def temporal_objective(
             shift = torch.randn(batch_size, 2, generator=corruption_rng).to(
                 frames.device
             )
+        current_frame = (
+            frames[:, timestamp, None].expand(-1, track_count, -1, -1, -1).flatten(0, 1)
+        )
+        current_features = (
+            base_output.pixel_features[:, timestamp, None]
+            .expand(-1, track_count, -1, -1, -1)
+            .flatten(0, 1)
+        )
+        if temporal.current_frame_only:
+            refined, visibility = temporal.refine_current(
+                current_frame,
+                base_logits[:, timestamp].flatten(0, 1),
+                current_features=current_features,
+                observation_valid=observed[:, timestamp].flatten(),
+                observation_score=scores[:, timestamp].flatten(),
+            )
+            mask_logits.append(refined.reshape(batch_size, track_count, *output_size))
+            visibility_logits.append(visibility.reshape(batch_size, track_count))
+            continue
+        assert flow_estimator is not None
+        with torch.no_grad():
+            flow = flow_estimator(frames[:, timestamp], frames[:, timestamp - 1])
+        flow = resize_flow(flow, output_size)
+        if warp_probability:
             scale = flow.new_tensor((output_size[1], output_size[0])) * 0.05
             flow = (
                 flow
@@ -316,22 +337,17 @@ def temporal_objective(
         agreement = torch.where(
             observed[:, timestamp], agreement, torch.zeros_like(agreement)
         )
-        current_features = base_output.pixel_features[:, timestamp]
         previous_features = base_output.pixel_features[:, timestamp - 1]
         observation_age = observation_age + frame_delta[:, timestamp, None]
         result = temporal(
-            frames[:, timestamp, None]
-            .expand(-1, track_count, -1, -1, -1)
-            .flatten(0, 1),
+            current_frame,
             frames[:, timestamp - 1, None]
             .expand(-1, track_count, -1, -1, -1)
             .flatten(0, 1),
             base_logits[:, timestamp].flatten(0, 1),
             previous_logits.flatten(0, 1),
             instance_flow.flatten(0, 1),
-            current_features=current_features[:, None]
-            .expand(-1, track_count, -1, -1, -1)
-            .flatten(0, 1),
+            current_features=current_features,
             previous_features=previous_features[:, None]
             .expand(-1, track_count, -1, -1, -1)
             .flatten(0, 1),
@@ -495,7 +511,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--visibility-loss-weight", type=float, default=0.1)
     parser.add_argument("--preferred-track-weight", type=float, default=1.0)
     parser.add_argument("--ignore-annotation-confidence", action="store_true")
-    parser.add_argument("--history-gate", action="store_true")
+    history = parser.add_mutually_exclusive_group()
+    history.add_argument("--history-gate", action="store_true")
+    history.add_argument("--current-frame-only", action="store_true")
     parser.add_argument("--runtime-observation-scores", action="store_true")
     parser.add_argument("--observation-drop-probability", type=float, default=0.0)
     parser.add_argument("--observation-swap-probability", type=float, default=0.0)
@@ -557,8 +575,12 @@ def main() -> None:
     base.requires_grad_(False).eval()
     if args.finetune_mask_head:
         base.head.requires_grad_(True).train()
-    flow = load_flow_estimator(args.flow_model, args.flow_checkpoint).to(device)
-    flow.requires_grad_(False).eval()
+    flow = None
+    if not args.current_frame_only:
+        flow = load_flow_estimator(args.flow_model, args.flow_checkpoint).to(device)
+        flow.requires_grad_(False).eval()
+    # Loading the frozen flow model can consume RNG before shared initialization.
+    set_seed(args.seed)
     train_loader, train_sampler = build_loader(train_split, args, training=True)
     validation_loader, validation_sampler = build_loader(
         validation_split, args, training=False
@@ -571,6 +593,7 @@ def main() -> None:
         feature_channels=sample_output.pixel_features.shape[2],
         use_history_gate=args.history_gate,
         runtime_observation_scores=args.runtime_observation_scores,
+        current_frame_only=args.current_frame_only,
     ).to(device)
     corruption = dict(
         drop_probability=args.observation_drop_probability,
@@ -721,6 +744,7 @@ def main() -> None:
                 "residual_limit": temporal.residual_limit,
                 "use_history_gate": args.history_gate,
                 "runtime_observation_scores": args.runtime_observation_scores,
+                "current_frame_only": args.current_frame_only,
             },
             "epoch": epoch + 1,
             "validation": validation_mean,

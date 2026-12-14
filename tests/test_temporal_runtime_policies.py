@@ -67,6 +67,29 @@ def test_default_retains_confirmation_delay_and_original_refinement():
     assert second.selected is not None and second.selected_mask.all()
 
 
+def test_replay_uses_the_reference_queries_and_fallback(monkeypatch):
+    original = FlowSISTemporal(Base(), Flow(), Refiner(), base_fallback=True)
+    replay = FlowSISTemporal(Base(), Flow(), Refiner(), base_fallback=True)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Replay must use the reference association and selection.")
+
+    monkeypatch.setattr(replay.tracker, "update", unexpected)
+    monkeypatch.setattr(replay.selector, "select", unexpected)
+    frame = torch.zeros(1, 3, 8, 8)
+    output = original.base(frame)
+    reference = original.infer_observations(output, frame, None, output_size=(8, 8))
+    paired = replay.infer_observations(
+        output, frame, None, output_size=(8, 8), reference=reference
+    )
+    assert paired.tracks is reference.tracks
+    assert paired.selected == reference.selected
+    assert (
+        paired.base_fallback_reason == reference.base_fallback_reason == "no_selection"
+    )
+    torch.testing.assert_close(paired.selected_mask, reference.selected_mask)
+
+
 @pytest.mark.parametrize("fallback_mask", ["base", "refined"])
 def test_fallback_returns_requested_mask_without_promoting_tentative_track(
     fallback_mask,

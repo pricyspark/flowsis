@@ -1,7 +1,9 @@
 """Regression tests for paired recurrent-state interventions."""
 
+import json
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from flowsis.cli.eval import temporal_state_probe as probe
@@ -24,7 +26,7 @@ def test_window_requires_a_real_same_class_swap_donor():
     ) == probe.ProbeWindow(2, 0, ())
 
 
-def test_probe_shares_observations_and_isolates_hidden_reset(monkeypatch):
+def test_probe_shares_observations_and_isolates_hidden_reset(monkeypatch, tmp_path):
     length = 6
     batch = {
         "frames": torch.zeros(1, length, 3, 8, 8),
@@ -68,6 +70,12 @@ def test_probe_shares_observations_and_isolates_hidden_reset(monkeypatch):
             return SimpleNamespace(final_logits=logits, hidden_state=hidden)
 
     base = SimpleNamespace(device=torch.device("cpu"), mask_threshold=0.5)
+    current = SimpleNamespace(
+        refine_current=lambda frame, logits, *, observation_valid, **kwargs: (
+            logits if observation_valid.item() else -logits,
+            None,
+        )
+    )
     rows = probe.probe_clip(
         base,
         lambda frame, _: frame.new_zeros(1, 2, 8, 8),
@@ -78,6 +86,7 @@ def test_probe_shares_observations_and_isolates_hidden_reset(monkeypatch):
         warmup=2,
         gap=1,
         recovery=3,
+        current=current,
     )
     assert len(base_calls) == length
     drop, first_recovery, *_ = rows
@@ -93,3 +102,15 @@ def test_probe_shares_observations_and_isolates_hidden_reset(monkeypatch):
         < first_recovery["clean"]
     )
     assert first_recovery["reset_logits_and_hidden"] == first_recovery["clean"] == 1.0
+    assert drop["current_clean"] == 1.0
+    assert drop["current_corrupted"] == pytest.approx(1 / 65)
+    assert first_recovery["current_clean"] == first_recovery["current_corrupted"] == 1.0
+    probe.write_probe(tmp_path, rows, config={}, clips=1)
+    report = json.loads((tmp_path / "probe_summary.json").read_text())
+    assert report["events"] == 1
+    assert report["corruption_by_offset"]["0"]["current_corrupted"] == pytest.approx(
+        1 / 65
+    )
+    assert report["recovery_by_offset"]["0"][
+        "carry_minus_current_corrupted"
+    ] == pytest.approx(-64 / 65)

@@ -31,6 +31,7 @@ def save_temporal_checkpoint(
                 "residual_limit": model.residual_limit,
                 "use_history_gate": model.history_gate is not None,
                 "runtime_observation_scores": model.runtime_observation_scores,
+                "current_frame_only": model.current_frame_only,
             },
             "metadata": dict(metadata or {}),
         },

@@ -55,6 +55,8 @@ class ProbeRow(TypedDict):
     carry: float
     reset_logits: float
     reset_logits_and_hidden: float
+    current_clean: float | None
+    current_corrupted: float | None
 
 
 def choose_window(
@@ -104,6 +106,8 @@ def probe_clip(
     warmup: int,
     gap: int,
     recovery: int,
+    window_gap: int | None = None,
+    current: TemporalRefinementBranch | None = None,
 ) -> list[ProbeRow]:
     from flowsis.cli.eval.evaluate_temporal import mask_metrics
 
@@ -122,7 +126,7 @@ def probe_clip(
         boxes[0],
         corruption,
         warmup=warmup,
-        gap=gap,
+        gap=gap if window_gap is None else window_gap,
         recovery=recovery,
     )
     if window is None:
@@ -214,6 +218,32 @@ def probe_clip(
         def dice(value: torch.Tensor) -> float:
             return mask_metrics(value, target, ignore, base.mask_threshold)[0]
 
+        current_clean = current_corrupted = None
+        if current is not None:
+            clean_logits, _ = current.refine_current(
+                frame,
+                current_logits,
+                current_features=features,
+                observation_valid=current_logits.new_ones(1),
+                observation_score=scores[track : track + 1],
+            )
+            current_clean = current_corrupted = dice(clean_logits)
+            if in_gap:
+                observed = corruption == "swap"
+                query_track = window.donors[position - start] if observed else track
+                corrupted_logits, _ = current.refine_current(
+                    frame,
+                    logits[query_track : query_track + 1],
+                    current_features=features,
+                    observation_valid=current_logits.new_tensor([observed]),
+                    observation_score=(
+                        scores[query_track : query_track + 1]
+                        if observed
+                        else scores.new_zeros(1)
+                    ),
+                )
+                current_corrupted = dice(corrupted_logits)
+
         rows.append(
             {
                 "video_id": spec.video_id,
@@ -231,6 +261,8 @@ def probe_clip(
                 "reset_logits_and_hidden": dice(
                     states.get("reset_logits_and_hidden", states["carry"]).logits
                 ),
+                "current_clean": current_clean,
+                "current_corrupted": current_corrupted,
             }
         )
     return rows
@@ -244,16 +276,22 @@ def write_probe(
     clips: int,
 ) -> None:
     recovery = [row for row in rows if row["phase"] == "recovery"]
+    corruption = [row for row in rows if row["phase"] == "corruption"]
     by_video: dict[str, list[ProbeRow]] = defaultdict(list)
     by_offset: dict[int, list[ProbeRow]] = defaultdict(list)
+    corruption_by_video: dict[str, list[ProbeRow]] = defaultdict(list)
+    corruption_by_offset: dict[int, list[ProbeRow]] = defaultdict(list)
     for row in recovery:
         by_video[row["video_id"]].append(row)
         by_offset[row["offset"]].append(row)
+    for row in corruption:
+        corruption_by_video[row["video_id"]].append(row)
+        corruption_by_offset[row["offset"]].append(row)
 
     def summarize(group: list[ProbeRow]) -> dict[str, int | float] | None:
         if not group:
             return None
-        return {
+        summary: dict[str, int | float] = {
             "frames": len(group),
             "base_dice": mean(row["base_dice"] for row in group),
             "clean": mean(row["clean"] for row in group),
@@ -270,6 +308,18 @@ def write_probe(
                 row["reset_logits_and_hidden"] - row["carry"] for row in group
             ),
         }
+        current_scores = []
+        for row in group:
+            clean, corrupted = row["current_clean"], row["current_corrupted"]
+            if clean is not None and corrupted is not None:
+                current_scores.append((row["carry"], clean, corrupted))
+        if current_scores:
+            summary["current_clean"] = mean(clean for _, clean, _ in current_scores)
+            summary["current_corrupted"] = mean(score for _, _, score in current_scores)
+            summary["carry_minus_current_corrupted"] = mean(
+                carry - score for carry, _, score in current_scores
+            )
+        return summary
 
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "probe_frames.csv").open("w", newline="") as handle:
@@ -281,7 +331,13 @@ def write_probe(
         "input_clips": clips,
         "events": sum(row["offset"] == 0 for row in recovery),
         "videos": len(by_video),
-        "corruption": summarize([row for row in rows if row["phase"] == "corruption"]),
+        "corruption": summarize(corruption),
+        "corruption_by_offset": {
+            key: summarize(group) for key, group in sorted(corruption_by_offset.items())
+        },
+        "corruption_by_video": {
+            key: summarize(group) for key, group in sorted(corruption_by_video.items())
+        },
         "recovery": summarize(recovery),
         "recovery_by_offset": {
             key: summarize(group) for key, group in sorted(by_offset.items())
