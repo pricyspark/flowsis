@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import statistics
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, cast
@@ -15,13 +17,21 @@ from datasets import Dataset
 from flowsis.artifacts import atomic_write_text
 from flowsis.base_checkpoint import load_base
 from flowsis.cli.common import dataset_from_args, ensure_split_exists
-from flowsis.cli.train.train_base import build_dataloader, build_dataset
+from flowsis.cli.eval.profile_base import synchronize
+from flowsis.cli.train.train_base import (
+    build_dataloader,
+    build_dataset,
+    load_label_names,
+)
 from flowsis.matching import (
     box_overlap_stratum,
     center_to_corners,
     match_object_queries,
 )
 from flowsis.utils import build_autocast_context, get_device, set_seed
+from flowsis.set_mask import SetMaskOutput
+from flowsis.temporal import TemporalRefinementBranch
+from flowsis.temporal_checkpoint import load_temporal_checkpoint
 
 
 def parse_args() -> argparse.Namespace:
@@ -43,6 +53,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--detection-threshold", type=float)
     parser.add_argument("--mask-threshold", type=float, default=0.5)
+    parser.add_argument("--instance-diagnostics", action="store_true")
+    parser.add_argument("--by-capture", action="store_true")
+    parser.add_argument("--measure-latency", action="store_true")
+    parser.add_argument(
+        "--accepted-ap-only",
+        action="store_true",
+        help="Compute AP using candidates at or above the detection threshold.",
+    )
+    parser.add_argument(
+        "--current-frame-refiner",
+        type=Path,
+        help="Apply a saved current-frame-only refiner to accepted queries.",
+    )
     parser.add_argument(
         "--overlap-iou-threshold",
         type=float,
@@ -64,7 +87,10 @@ def parse_args() -> argparse.Namespace:
         default=False,
     )
     parser.add_argument("--seed", type=int, default=42)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.current_frame_refiner and not args.accepted_ap_only:
+        parser.error("--current-frame-refiner requires --accepted-ap-only.")
+    return args
 
 
 def _mask_metrics(
@@ -224,11 +250,98 @@ def _greedy_ap_records(
     return records
 
 
+def _instance_diagnostics(
+    target_masks: torch.Tensor,
+    matched_masks: torch.Tensor,
+    matches: torch.Tensor,
+    target_labels: torch.Tensor,
+    labels: torch.Tensor,
+    accepted: torch.Tensor,
+    box_similarity: torch.Tensor,
+    mask_similarity: torch.Tensor,
+) -> Counter[str]:
+    target_indices = torch.arange(matches.numel(), device=matches.device)
+    same_class = labels[:, None] == target_labels
+    accepted_boxes = accepted[:, None] & (box_similarity >= 0.5)
+    correct_boxes = accepted_boxes & same_class
+    has_box = accepted_boxes.any(dim=0)
+    has_correct_box = correct_boxes.any(dim=0)
+    localized = correct_boxes[matches, target_indices]
+    correctly_classified = accepted[matches] & (labels[matches] == target_labels)
+    stats = Counter(
+        images=1,
+        targets=matches.numel(),
+        missing_box_targets=int((~has_box).sum().item()),
+        wrong_class_box_targets=int((has_box & ~has_correct_box).sum().item()),
+        localized_matches=int(localized.sum().item()),
+        visible_target_pixels=int(target_masks.sum().item()),
+        recovered_target_pixels=int(
+            (matched_masks & target_masks & correctly_classified[:, None, None])
+            .sum()
+            .item()
+        ),
+    )
+    if matches.numel() > 1:
+        # A pixel also labeled as part of this target has ambiguous ownership.
+        localized_masks = matched_masks & localized[:, None, None]
+        neighbors = target_masks.any(dim=0) & ~target_masks
+        stats["localized_mask_pixels"] = int(localized_masks.sum().item())
+        stats["neighbor_spill_pixels"] = int((localized_masks & neighbors).sum().item())
+    # Count extra accepted masks at IoU >= 0.5 on already recovered instances.
+    good_masks = same_class & accepted[:, None] & (mask_similarity >= 0.5)
+    recovered = good_masks[matches, target_indices]
+    used_queries = torch.zeros_like(accepted)
+    used_queries[matches[recovered]] = True
+    stats["duplicate_mask_queries"] = int(
+        ((good_masks & recovered).any(dim=1) & ~used_queries).sum().item()
+    )
+    return stats
+
+
+def _refine_accepted_queries(
+    refiner: TemporalRefinementBranch,
+    output: SetMaskOutput,
+    images: torch.Tensor | list[torch.Tensor],
+    scores: torch.Tensor,
+    accepted: torch.Tensor,
+) -> None:
+    for image, rgb in enumerate(images):
+        queries = accepted[image].nonzero(as_tuple=True)[0]
+        if not queries.numel():
+            continue
+        frame = rgb.to(device=scores.device, dtype=torch.float32)[None] / 255
+        pixel_features = output.pixel_features[image : image + 1].float()
+        for indices in queries.split(4):
+            size = indices.numel()
+            logits, _ = refiner.refine_current(
+                frame.expand(size, -1, -1, -1),
+                output.mask_logits[image, indices, None].float(),
+                current_features=pixel_features.expand(size, -1, -1, -1),
+                observation_valid=accepted[image, indices],
+                observation_score=(
+                    scores[image, indices]
+                    if refiner.runtime_observation_scores
+                    else output.class_weights[image, indices].amax(dim=-1)
+                ).float(),
+            )
+            output.mask_logits[image, indices] = logits[:, 0].to(
+                output.mask_logits.dtype
+            )
+
+
 @torch.inference_mode()
 def evaluate_model_with_curves(
-    model: Any, loader: Any, args: argparse.Namespace
+    model: Any,
+    loader: Any,
+    args: argparse.Namespace,
+    *,
+    current_refiner: TemporalRefinementBranch | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, np.ndarray]]]:
     overlap_threshold = getattr(args, "overlap_iou_threshold", 0.0)
+    diagnose_instances = getattr(args, "instance_diagnostics", False)
+    by_capture = getattr(args, "by_capture", False)
+    measure_latency = getattr(args, "measure_latency", False)
+    accepted_ap_only = getattr(args, "accepted_ap_only", False)
     if not 0.0 <= overlap_threshold <= 1.0:
         raise ValueError("--overlap-iou-threshold must be between 0 and 1.")
     threshold = (
@@ -270,8 +383,14 @@ def evaluate_model_with_curves(
     }
     target_count = prediction_count = true_positive_count = 0
     empty_images = empty_false_positives = image_count = 0
+    diagnostics: dict[str, Counter[str]] = defaultdict(Counter)
+    capture_dice: dict[str, list[float]] = defaultdict(list)
+    timings: list[float] = []
     model.eval()
     for batch in loader:
+        if measure_latency:
+            synchronize(model.device)
+            started = time.perf_counter()
         inputs = model.detector.preprocess(batch["images"], device_preprocess=True)
         pixels = cast(torch.Tensor, inputs["pixel_values"]).to(model.device)
         pixel_mask = inputs.get("pixel_mask")
@@ -279,14 +398,17 @@ def evaluate_model_with_curves(
             pixel_mask = pixel_mask.to(model.device)
         else:
             pixel_mask = None
-        object_images = batch["object_image_indices"].to(model.device)
-        object_labels = batch["object_labels"].to(model.device)
-        object_boxes = batch["object_boxes"].to(model.device)
-        target_masks = batch["target_masks"].to(model.device) >= 0.5
         with model.detector_autocast_context():
             detector_output = model.detector.forward_features(
                 pixels, pixel_mask=pixel_mask
             )
+        if measure_latency:
+            synchronize(model.device)
+            detector_seconds = time.perf_counter() - started
+        object_images = batch["object_image_indices"].to(model.device)
+        object_labels = batch["object_labels"].to(model.device)
+        object_boxes = batch["object_boxes"].to(model.device)
+        target_masks = batch["target_masks"].to(model.device) >= 0.5
         matches = match_object_queries(
             detector_output.query_logits,
             detector_output.query_boxes,
@@ -302,11 +424,21 @@ def evaluate_model_with_curves(
             class_weights[object_images, matches] = F.one_hot(
                 object_labels, num_classes=class_weights.shape[-1]
             ).to(class_weights.dtype)
+        if measure_latency:
+            synchronize(model.device)
+            started = time.perf_counter()
         with build_autocast_context(enabled=args.amp, device=model.device):
             output = model.head(detector_output, class_weights=class_weights)
         scores, labels = output.detector.query_logits.sigmoid().max(dim=-1)
         predicted_boxes = center_to_corners(output.detector.query_boxes).clamp(0.0, 1.0)
         accepted = scores >= threshold
+        if current_refiner is not None:
+            _refine_accepted_queries(
+                current_refiner, output, batch["images"], scores, accepted
+            )
+        if measure_latency:
+            synchronize(model.device)
+            timings.append(1000 * (detector_seconds + time.perf_counter() - started))
         image_object_counts = torch.bincount(
             object_images, minlength=batch["batch_size"]
         )
@@ -340,22 +472,24 @@ def evaluate_model_with_curves(
                     oracle_logits[target_index].sigmoid() >= args.mask_threshold
                 )
                 oracle_dice, oracle_iou = _mask_metrics(oracle_prediction, target)
-                values["oracle_dice"].append(oracle_dice)
-                values["oracle_iou"].append(oracle_iou)
+                query_accepted = bool(accepted[image, query])
+                if query_accepted or not accepted_ap_only:
+                    values["oracle_dice"].append(oracle_dice)
+                    values["oracle_iou"].append(oracle_iou)
+                    overlap_values[overlap_stratum]["oracle_dice"].append(oracle_dice)
+                    overlap_values[overlap_stratum]["oracle_iou"].append(oracle_iou)
                 label = int(object_labels[target_index].item())
-                valid = (
-                    bool(accepted[image, query]) and int(labels[image, query]) == label
-                )
+                valid = query_accepted and int(labels[image, query]) == label
                 dice, iou, boundary = 0.0, 0.0, 0.0
                 if valid:
                     dice, iou = oracle_dice, oracle_iou
                     boundary = _boundary_f1(oracle_prediction, target)
                 values["matched_dice"].append(dice)
+                if by_capture:
+                    capture_dice[batch["capture_groups"][image]].append(dice)
                 values["matched_iou"].append(iou)
                 values["boundary_f1"].append(boundary)
                 for name, value in (
-                    ("oracle_dice", oracle_dice),
-                    ("oracle_iou", oracle_iou),
                     ("matched_dice", dice),
                     ("matched_iou", iou),
                     ("boundary_f1", boundary),
@@ -384,10 +518,11 @@ def evaluate_model_with_curves(
             target_labels = object_labels[target_indices]
             target_box_values = object_boxes[target_indices]
             box_similarity = _box_iou(predicted_boxes[image], target_box_values)
+            ap_queries = accepted[image] if accepted_ap_only else slice(None)
             image_box_records = _greedy_ap_records(
-                scores[image],
-                labels[image],
-                box_similarity,
+                scores[image, ap_queries],
+                labels[image, ap_queries],
+                box_similarity[ap_queries],
                 target_labels,
                 threshold=0.5,
             )
@@ -414,10 +549,29 @@ def evaluate_model_with_curves(
                 mask_similarity = intersection / union.clamp_min(1.0)
             else:
                 mask_similarity = scores.new_empty((scores.shape[1], 0))
+            if diagnose_instances and target_indices.numel():
+                stats = _instance_diagnostics(
+                    target_masks[target_indices],
+                    oracle_logits[target_indices].sigmoid() >= args.mask_threshold,
+                    matches[target_indices],
+                    target_labels,
+                    labels[image],
+                    accepted[image],
+                    box_similarity,
+                    mask_similarity,
+                )
+                diagnostics["all"].update(stats)
+                if target_indices.numel() == 1:
+                    diagnostics["single"].update(stats)
+                else:
+                    diagnostics["multi"].update(stats)
+                    diagnostics[f"{overlap_stratum}_multi"].update(stats)
+                    if target_labels.unique().numel() < target_labels.numel():
+                        diagnostics["same_class_multi"].update(stats)
             image_mask_records = _greedy_ap_records(
-                scores[image],
-                labels[image],
-                mask_similarity,
+                scores[image, ap_queries],
+                labels[image, ap_queries],
+                mask_similarity[ap_queries],
                 target_labels,
                 threshold=0.5,
             )
@@ -545,6 +699,31 @@ def evaluate_model_with_curves(
             },
         }
     )
+    if diagnose_instances:
+        summary["instance_diagnostics"] = {}
+        for cohort, stats in diagnostics.items():
+            summary["instance_diagnostics"][cohort] = {
+                **stats,
+                "visible_pixel_recall": (
+                    stats["recovered_target_pixels"] / stats["visible_target_pixels"]
+                    if stats["visible_target_pixels"]
+                    else None
+                ),
+                "neighbor_spill_fraction": (
+                    stats["neighbor_spill_pixels"] / stats["localized_mask_pixels"]
+                    if stats["localized_mask_pixels"]
+                    else None
+                ),
+            }
+    if by_capture:
+        summary["by_capture"] = {
+            group: {"targets": len(dice), "matched_dice": statistics.mean(dice)}
+            for group, dice in capture_dice.items()
+        }
+    if timings:
+        summary["inference_median_ms_per_batch"] = statistics.median(
+            timings[10:] or timings
+        )
     curves = {
         "box AP50": _precision_recall_curve(box_records, target_count),
         "mask AP50": _precision_recall_curve(mask_records, target_count),
@@ -579,6 +758,21 @@ def main() -> None:
     dataset = dataset_from_args(args)
     ensure_split_exists(dataset, args.split, role="evaluation")
     split = cast(Dataset, dataset[args.split])
+    current_refiner = None
+    if args.current_frame_refiner:
+        current_refiner = load_temporal_checkpoint(
+            args.current_frame_refiner, device=device
+        )
+        if not current_refiner.current_frame_only:
+            raise ValueError("The reference checkpoint must be current-frame-only.")
+        if current_refiner.feature_channels != model.head.mask_dim:
+            raise ValueError(
+                "The reference refiner and mask head feature dimensions differ."
+            )
+    if args.by_capture and model.label_names != load_label_names(split):
+        raise ValueError(
+            "Evaluation dataset class order differs from the base checkpoint."
+        )
     if args.max_images is not None:
         split = split.select(range(min(args.max_images, len(split))))
     data_args = argparse.Namespace(
@@ -590,7 +784,30 @@ def main() -> None:
     )
     evaluation_dataset = build_dataset(split, data_args, training=False)
     loader = build_dataloader(evaluation_dataset, data_args, training=False)
-    summary, curves = evaluate_model_with_curves(model, loader, args)
+    summary, curves = evaluate_model_with_curves(
+        model, loader, args, current_refiner=current_refiner
+    )
+    if args.by_capture:
+        summary["evaluation"] = {
+            "model_path": str(args.model_path),
+            "current_frame_refiner": (
+                str(args.current_frame_refiner) if args.current_frame_refiner else None
+            ),
+            "dataset_path": args.dataset_path,
+            "dataset_fingerprint": split._fingerprint,
+            "split": args.split,
+            "accepted_ap_only": args.accepted_ap_only,
+            "detection_threshold": (
+                args.detection_threshold
+                if args.detection_threshold is not None
+                else model.detection_threshold
+            ),
+            "mask_threshold": args.mask_threshold,
+            "batch_size": args.batch_size,
+            "head_parameters": sum(
+                parameter.numel() for parameter in model.head.parameters()
+            ),
+        }
     text = json.dumps(summary, indent=2, sort_keys=True) + "\n"
     print(text, end="")
     atomic_write_text(args.output_path, text)

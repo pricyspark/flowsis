@@ -10,7 +10,12 @@ import torch.nn as nn
 from transformers.feature_extraction_utils import BatchFeature
 
 from flowsis.base import FlowSISBase
-from flowsis.base_checkpoint import load_base_checkpoint, save_base_checkpoint
+from flowsis.base_checkpoint import (
+    load_base,
+    load_base_checkpoint,
+    save_base_checkpoint,
+)
+from flowsis.cli.train.train_base import expand_mask_head
 from flowsis.pretrained import DetectorFeatureOutput
 from flowsis.set_mask import SetMaskHead
 
@@ -124,6 +129,40 @@ def test_checkpoint_embeds_prompts(tmp_path: Path) -> None:
     torch.testing.assert_close(
         checkpoint.prompt_embeddings, model.head.prompt_embeddings.cpu()
     )
+
+
+@pytest.mark.parametrize("expansion", ["residual", "wide"])
+def test_expanded_head_starts_at_base_and_round_trips(
+    expansion: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = build_model().eval()
+    pixels = torch.zeros(2, 3, 16, 16)
+    original = model(pixels).mask_logits.detach()
+    original_parameters = sum(
+        parameter.numel() for parameter in model.head.parameters()
+    )
+    expand_mask_head(model, expansion)
+    expanded = model(pixels).mask_logits
+    torch.testing.assert_close(expanded, original)
+    expanded.square().mean().backward()
+    if expansion == "residual":
+        residual = model.head.mask_residual
+        assert residual is not None
+        assert residual.strength.weight.grad.abs().sum() > 0
+    else:
+        final = model.head.query_text_fusion.mask_mlp[-1]
+        assert final.weight.grad[:, 32:].abs().sum() > 0
+    assert (
+        sum(parameter.numel() for parameter in model.head.parameters())
+        > original_parameters
+    )
+    path = save_base_checkpoint(model, tmp_path)
+    monkeypatch.setattr(
+        "flowsis.base_checkpoint.load_detector", lambda *args, **kwargs: FakeDetector()
+    )
+    reloaded = load_base(path, use_amp=False)
+    assert reloaded.head_config == model.head_config
+    torch.testing.assert_close(reloaded(pixels).mask_logits, expanded)
 
 
 @pytest.mark.parametrize(

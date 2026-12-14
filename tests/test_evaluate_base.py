@@ -164,6 +164,66 @@ def test_evaluation_respects_max_images_within_batch(evaluation_case):
     assert "box AP50 (nonoverlapping)" not in curves
 
 
+def test_instance_diagnostics_count_exclusive_neighbor_spill_and_misses(
+    evaluation_case,
+):
+    model, loader, args = evaluation_case
+    result = model.head()
+    targets = loader[0]["target_masks"]
+    result.mask_logits[0, 0] = torch.maximum(targets[0], targets[1]) * 16 - 8
+    args.instance_diagnostics = True
+
+    summary, _ = evaluate_model_with_curves(model, loader, args)
+    diagnostics = summary["instance_diagnostics"]
+    overlapping = diagnostics["overlapping_multi"]
+    assert overlapping["localized_matches"] == 2
+    assert overlapping["neighbor_spill_pixels"] == 20
+    assert overlapping["neighbor_spill_fraction"] == pytest.approx(20 / 92)
+    assert overlapping["visible_pixel_recall"] == 1.0
+    assert diagnostics["multi"]["wrong_class_box_targets"] == 2
+    assert (
+        diagnostics["multi"]["wrong_class_box_targets"]
+        == diagnostics["same_class_multi"]["wrong_class_box_targets"]
+    )
+    assert diagnostics["nonoverlapping_multi"]["neighbor_spill_fraction"] is None
+    assert diagnostics["all"]["visible_pixel_recall"] == pytest.approx(88 / 96)
+
+
+def test_current_reference_refines_only_accepted_queries_and_counts_capture_misses(
+    evaluation_case,
+):
+    model, loader, args = evaluation_case
+    original_head = model.head
+
+    def head(*a, **kw):
+        output = original_head(*a, **kw)
+        output.pixel_features = torch.zeros(4, 2, 8, 8)
+        return output
+
+    model.head = head
+    batch = loader[0]
+    batch["images"] = torch.zeros(4, 3, 8, 8, dtype=torch.uint8)
+    batch["capture_groups"] = ["capture-a", "capture-b", "capture-b", "empty"]
+    args.detection_threshold = 0.9995
+    args.accepted_ap_only = args.by_capture = True
+    calls = []
+
+    def refine(frame, logits, **kwargs):
+        calls.append(len(frame))
+        return logits - 20, None
+
+    refiner = SimpleNamespace(runtime_observation_scores=True, refine_current=refine)
+    summary, _ = evaluate_model_with_curves(
+        model, loader, args, current_refiner=refiner
+    )
+
+    assert calls == [1]
+    assert summary["box_ap50"] == pytest.approx(1 / 5)
+    assert summary["mask_ap50"] == 0
+    assert summary["by_capture"]["capture-a"]["targets"] == 2
+    assert summary["by_capture"]["capture-b"] == {"targets": 3, "matched_dice": 0}
+
+
 def test_overlap_threshold_changes_group_without_changing_overall(evaluation_case):
     model, loader, args = evaluation_case
     args.overlap_iou_threshold = 0.5

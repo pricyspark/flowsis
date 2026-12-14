@@ -114,6 +114,7 @@ class QueryTextFusion(nn.Module):
         mask_dim: int = 256,
         conditioning: TextConditioning = "frozen",
         temperature: float = 1.0,
+        mask_mlp_extra: int = 0,
     ) -> None:
         super().__init__()
         if prompt_embeddings.ndim != 3:
@@ -147,11 +148,12 @@ class QueryTextFusion(nn.Module):
         self.text_gate = nn.Linear(mask_dim * 2, mask_dim)
         self.text_delta = nn.Linear(mask_dim * 2, mask_dim)
         self.fusion_norm = nn.LayerNorm(mask_dim)
+        mask_mlp_width = mask_dim * 4 + mask_mlp_extra
         self.mask_mlp = nn.Sequential(
             nn.LayerNorm(mask_dim),
-            nn.Linear(mask_dim, mask_dim * 4),
+            nn.Linear(mask_dim, mask_mlp_width),
             nn.GELU(),
-            nn.Linear(mask_dim * 4, mask_dim),
+            nn.Linear(mask_mlp_width, mask_dim),
         )
         nn.init.zeros_(self.text_delta.weight)
         nn.init.zeros_(self.text_delta.bias)
@@ -234,6 +236,35 @@ class SetMaskOutput:
     matches: torch.Tensor | None = None
 
 
+class MaskResidual(nn.Module):
+    """Correct query logits using shared local image context at half resolution."""
+
+    def __init__(self, mask_dim: int, width: int) -> None:
+        super().__init__()
+        self.pixel_context = nn.Sequential(
+            nn.Conv2d(mask_dim, width, 1),
+            nn.Conv2d(width, width, 3, padding=1, groups=width),
+            nn.GELU(),
+        )
+        self.query_context = nn.Linear(mask_dim, width)
+        self.strength = nn.Linear(mask_dim, 1)
+        nn.init.zeros_(self.strength.weight)
+        nn.init.zeros_(self.strength.bias)
+
+    def forward(
+        self, logits: torch.Tensor, pixels: torch.Tensor, queries: torch.Tensor
+    ) -> torch.Tensor:
+        local_logits = F.avg_pool2d(logits, 2, ceil_mode=True)
+        context = self.pixel_context(F.avg_pool2d(pixels, 2, ceil_mode=True))
+        query_context = self.query_context(queries)
+        evidence = torch.einsum("bqd,bdhw->bqhw", query_context, context)
+        delta = (evidence + local_logits.tanh()).tanh()
+        delta = F.interpolate(
+            delta, size=logits.shape[-2:], mode="bilinear", align_corners=False
+        )
+        return logits + 5.0 * self.strength(queries).tanh().unsqueeze(-1) * delta
+
+
 class SetMaskHead(nn.Module):
     def __init__(
         self,
@@ -251,8 +282,13 @@ class SetMaskHead(nn.Module):
         box_sharpness: float = 30.0,
         box_prior_initial_strength: float = 0.25,
         box_prior_max_strength: float = 1.0,
+        use_query_local_features: bool = False,
+        mask_residual_width: int = 0,
+        mask_mlp_extra: int = 0,
     ) -> None:
         super().__init__()
+        if min(mask_residual_width, mask_mlp_extra) < 0:
+            raise ValueError("Mask expansion dimensions must be non-negative.")
         if box_expansion <= 0.0 or box_sharpness <= 0.0:
             raise ValueError("Box expansion and sharpness must be positive.")
         if not 0.0 <= box_prior_initial_strength <= box_prior_max_strength:
@@ -269,6 +305,7 @@ class SetMaskHead(nn.Module):
             mask_dim=mask_dim,
             conditioning=text_conditioning,
             temperature=text_temperature,
+            mask_mlp_extra=mask_mlp_extra,
         )
         self.mask_dim = int(mask_dim)
         self.use_box_prior = bool(use_box_prior)
@@ -283,6 +320,14 @@ class SetMaskHead(nn.Module):
         else:
             initial_logit = math.log(ratio / (1.0 - ratio))
         self.box_prior_logit = nn.Parameter(torch.tensor(initial_logit))
+        self.query_local_projection = (
+            nn.Parameter(torch.zeros(mask_dim, mask_dim))
+            if use_query_local_features
+            else None
+        )
+        self.mask_residual = (
+            MaskResidual(mask_dim, mask_residual_width) if mask_residual_width else None
+        )
 
     @property
     def prompt_embeddings(self) -> torch.Tensor:
@@ -300,6 +345,12 @@ class SetMaskHead(nn.Module):
         half_size = 0.5 * size
         return torch.cat((center - half_size, center + half_size), dim=-1)
 
+    def expanded_box_corners(self, boxes: torch.Tensor) -> torch.Tensor:
+        corners = self.center_to_corners(boxes)
+        center = 0.5 * (corners[..., :2] + corners[..., 2:])
+        size = (corners[..., 2:] - corners[..., :2]) * self.box_expansion
+        return torch.cat((center - 0.5 * size, center + 0.5 * size), dim=-1).clamp(0, 1)
+
     def soft_box_gates(
         self,
         boxes: torch.Tensor,
@@ -307,12 +358,7 @@ class SetMaskHead(nn.Module):
         height: int,
         width: int,
     ) -> torch.Tensor:
-        corners = self.center_to_corners(boxes)
-        center = 0.5 * (corners[..., :2] + corners[..., 2:])
-        size = (corners[..., 2:] - corners[..., :2]) * self.box_expansion
-        corners = torch.cat((center - 0.5 * size, center + 0.5 * size), dim=-1).clamp(
-            0.0, 1.0
-        )
+        corners = self.expanded_box_corners(boxes)
         x1, y1, x2, y2 = corners.unbind(dim=-1)
         y = (
             torch.arange(height, device=boxes.device, dtype=boxes.dtype) + 0.5
@@ -330,6 +376,41 @@ class SetMaskHead(nn.Module):
         )
         return inside_x * inside_y
 
+    def query_local_delta(
+        self,
+        pixel_features: torch.Tensor,
+        mask_embeddings: torch.Tensor,
+        boxes: torch.Tensor,
+        projection: torch.Tensor,
+    ) -> torch.Tensor:
+        """Use each query to pool its box's appearance into a mask embedding delta."""
+        corners = self.expanded_box_corners(boxes)
+        start, end = corners.split(2, dim=-1)
+        valid = boxes.isfinite().all(dim=-1) & (end > start).all(dim=-1)
+        start = torch.where(valid[..., None], start, 0.0)
+        end = torch.where(valid[..., None], end, 0.0)
+        grid_size = 4
+        offsets = (
+            torch.arange(grid_size, device=boxes.device, dtype=boxes.dtype) + 0.5
+        ) / grid_size
+        y, x = torch.meshgrid(offsets, offsets, indexing="ij")
+        offsets_xy = torch.stack((x, y), dim=-1)
+        grid = (
+            start[..., None, None, :] + (end - start)[..., None, None, :] * offsets_xy
+        )
+        # Sample all query boxes together without replicating the feature map.
+        sampled = F.grid_sample(
+            pixel_features,
+            (grid.flatten(1, 2) * 2 - 1).to(pixel_features.dtype),
+            padding_mode="border",
+            align_corners=False,
+        )
+        tokens = sampled.unflatten(2, (boxes.shape[1], grid_size)).flatten(3)
+        attention = torch.einsum("bqd,bdqk->bqk", mask_embeddings, tokens)
+        attention = (attention / math.sqrt(self.mask_dim)).float().softmax(dim=-1)
+        pooled = torch.einsum("bqk,bdqk->bqd", attention.to(tokens.dtype), tokens)
+        return torch.where(valid[..., None], F.linear(pooled, projection), 0.0)
+
     def forward(
         self,
         detector: DetectorFeatureOutput,
@@ -345,6 +426,11 @@ class SetMaskHead(nn.Module):
             detector.query_logits,
             class_weights=class_weights,
         )
+        projection = self.query_local_projection
+        if projection is not None:
+            mask_embeddings = mask_embeddings + self.query_local_delta(
+                pixel_features, mask_embeddings, detector.query_boxes, projection
+            )
         mask_logits = torch.einsum("bqd,bdhw->bqhw", mask_embeddings, pixel_features)
         if self.use_box_prior:
             gates = self.soft_box_gates(
@@ -355,6 +441,10 @@ class SetMaskHead(nn.Module):
             prior = torch.log(gates.float().clamp_min(1e-4)).to(mask_logits.dtype)
             mask_logits = (
                 mask_logits + self.box_prior_strength.to(mask_logits.dtype) * prior
+            )
+        if self.mask_residual is not None:
+            mask_logits = self.mask_residual(
+                mask_logits, pixel_features, mask_embeddings
             )
         return SetMaskOutput(
             mask_logits=mask_logits,

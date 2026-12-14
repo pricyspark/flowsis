@@ -49,6 +49,33 @@ def test_set_head_shapes_and_gradient_paths() -> None:
     assert head.prompt_embeddings.grad is None
 
 
+def test_query_local_head_starts_at_baseline_and_learns_from_box_features() -> None:
+    detector = detector_output()
+    detector.query_boxes = torch.tensor(
+        [[[0.25, 0.5, 0.3, 0.4], [0.75, 0.5, 0.3, 0.4], [0.5, 0.5, -0.2, 0.2]]]
+    ).expand(2, -1, -1)
+    detector.query_embeddings = detector.query_embeddings[:, :1].expand(-1, 3, -1)
+    detector.query_logits = detector.query_logits[:, :1].expand(-1, 3, -1)
+    torch.manual_seed(17)
+    baseline = build_head(use_box_prior=False)
+    torch.manual_seed(17)
+    local = build_head(use_box_prior=False, use_query_local_features=True)
+    original = baseline(detector).mask_logits
+    before = local(detector).mask_logits
+    torch.testing.assert_close(before, original, atol=0, rtol=0)
+
+    projection = local.query_local_projection
+    assert projection is not None
+    before[:, 0].square().mean().backward()
+    assert projection.grad is not None
+    assert projection.grad.abs().sum() > 0
+    with torch.no_grad():
+        projection.copy_(torch.eye(8))
+    after = local(detector).mask_logits
+    assert not torch.allclose(after[:, 0], after[:, 1])
+    torch.testing.assert_close(after[:, 2], original[:, 2], atol=0, rtol=0)
+
+
 def test_text_delta_starts_as_query_only_and_none_bypasses_delta() -> None:
     prompts = torch.randn(3, 2, 7)
     fusion = QueryTextFusion(10, prompts, mask_dim=8, conditioning="frozen")

@@ -18,6 +18,7 @@ from transformers import get_scheduler
 from flowsis.artifacts import atomic_write_text
 from flowsis.base import FlowSISBase
 from flowsis.base_checkpoint import (
+    load_base,
     load_base_checkpoint,
     save_base_checkpoint,
 )
@@ -53,7 +54,7 @@ from flowsis.data.prompts import load_prompt_bank
 from flowsis.matching import match_object_queries, segmentation_objective
 from flowsis.pretrained import BaseDetector, load_detector
 from flowsis.pretrained.image_processing import image_to_rgb_tensor
-from flowsis.set_mask import SetMaskHead, TextConditioning
+from flowsis.set_mask import MaskResidual, SetMaskHead, TextConditioning
 from flowsis.utils import (
     build_autocast_context,
     build_grad_scaler,
@@ -65,6 +66,7 @@ from flowsis.utils import (
 )
 
 StageName = Literal["head", "neck", "all"]
+HeadExpansion = Literal["residual", "wide"]
 
 
 def parse_args() -> argparse.Namespace:
@@ -84,7 +86,11 @@ def parse_args() -> argparse.Namespace:
         type=int,
         help="Limit validation work for smoke tests; omit for real experiments.",
     )
-    parser.add_argument("--text-embeddings-dir", required=True)
+    parser.add_argument("--text-embeddings-dir")
+    parser.add_argument(
+        "--init-base", type=Path, help="Initialize from a saved base bundle."
+    )
+    parser.add_argument("--head-expansion", choices=("residual", "wide"))
     parser.add_argument("--output-dir", default="outputs/base")
     parser.add_argument("--resume-from")
     add_detector_arguments(
@@ -101,10 +107,16 @@ def parse_args() -> argparse.Namespace:
         default="frozen",
     )
     parser.add_argument("--text-temperature", type=float, default=1.0)
+    parser.add_argument("--predicted-text-only", action="store_true")
     parser.add_argument(
         "--pixel-detail", choices=("stride4", "stride8"), default="stride4"
     )
     parser.add_argument("--no-box-prior", action="store_true")
+    parser.add_argument(
+        "--query-local-features",
+        action="store_true",
+        help="Condition mask embeddings on image features sampled in each query box.",
+    )
     parser.add_argument("--box-expansion", type=float, default=1.2)
     parser.add_argument("--box-sharpness", type=float, default=30.0)
     parser.add_argument("--box-prior-strength", type=float, default=0.25)
@@ -178,7 +190,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--rotation-min-degrees", type=float, default=-22.5)
     parser.add_argument("--rotation-max-degrees", type=float, default=22.5)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.init_base is None:
+        if args.text_embeddings_dir is None:
+            parser.error("--text-embeddings-dir is required without --init-base.")
+        if args.head_expansion:
+            parser.error("--head-expansion requires --init-base.")
+    return args
 
 
 def parse_stage_spec(spec: str) -> list[tuple[StageName, int]]:
@@ -275,6 +293,13 @@ def _normalized_box(obj: dict[str, Any], example: dict[str, Any]) -> list[float]
     ]
 
 
+def capture_group(example: dict[str, Any]) -> str:
+    for field in ("video_id", "capture_session_id", "sample_id"):
+        if example.get(field) not in (None, ""):
+            return f"{field}/{example[field]}"
+    return "unknown"
+
+
 def collate_examples(batch: list[dict[str, Any]], *, image_size: int) -> dict[str, Any]:
     image_tensors = [
         image_to_rgb_tensor(get_image(example, convert_mode="RGB")) for example in batch
@@ -300,6 +325,7 @@ def collate_examples(batch: list[dict[str, Any]], *, image_size: int) -> dict[st
     ]
     return {
         "images": images,
+        "capture_groups": [capture_group(example) for example in batch],
         "annotations": [
             {
                 "image_id": numeric_image_id(example.get("image_id"), index),
@@ -427,6 +453,8 @@ def build_model(
         "box_sharpness": args.box_sharpness,
         "box_prior_initial_strength": args.box_prior_strength,
     }
+    if args.query_local_features:
+        head_config["use_query_local_features"] = True
     head = SetMaskHead(prompt_embeddings=prompt_bank, **head_config)
     return FlowSISBase(
         detector,
@@ -440,6 +468,44 @@ def build_model(
         detector_amp=args.detector_amp,
         device_preprocess=True,
     ).to(detector.device)
+
+
+def expand_mask_head(model: FlowSISBase, expansion: HeadExpansion) -> None:
+    """Grow a saved head while preserving its initial mask predictions."""
+    config = dict(model.head_config)
+    if config.get("mask_residual_width") or config.get("mask_mlp_extra"):
+        raise ValueError("Initialize expansions from a base without either expansion.")
+    width = 32
+    mask_dim = model.head.mask_dim
+    with torch.random.fork_rng(devices=[]):
+        if expansion == "residual":
+            config["mask_residual_width"] = width
+        else:
+            residual = MaskResidual(mask_dim, width)
+            added_parameters = sum(
+                parameter.numel() for parameter in residual.parameters()
+            )
+            config["mask_mlp_extra"] = max(
+                1, round(added_parameters / (2 * mask_dim + 1))
+            )
+        head = SetMaskHead(
+            prompt_embeddings=model.head.prompt_embeddings.cpu(), **config
+        )
+    new_weights = head.state_dict()
+    for name, weight in model.head.state_dict().items():
+        destination = new_weights[name]
+        if name in (
+            "query_text_fusion.mask_mlp.1.weight",
+            "query_text_fusion.mask_mlp.1.bias",
+        ):
+            destination[: weight.shape[0]].copy_(weight)
+        elif name == "query_text_fusion.mask_mlp.3.weight":
+            destination.zero_()
+            destination[:, : weight.shape[1]].copy_(weight)
+        else:
+            destination.copy_(weight)
+    model.head = head.to(model.device)
+    model.head_config = config
 
 
 def configure_stage(
@@ -702,17 +768,34 @@ def main() -> None:
             "validation_images": len(validation_split),
         },
     )
-    prompt_bank = load_prompt_bank(label_names, args.text_embeddings_dir)
-    detector = cast(
-        BaseDetector,
-        load_detector(
-            args.detector_model_source,
-            architecture=args.detector_architecture,
-            image_size=args.image_size,
+    if args.init_base is None:
+        prompt_bank = load_prompt_bank(label_names, args.text_embeddings_dir)
+        detector = cast(
+            BaseDetector,
+            load_detector(
+                args.detector_model_source,
+                architecture=args.detector_architecture,
+                image_size=args.image_size,
+                device=device,
+            ),
+        )
+        model = build_model(detector, prompt_bank, label_names, args)
+    else:
+        model = load_base(
+            args.init_base,
             device=device,
-        ),
-    )
-    model = build_model(detector, prompt_bank, label_names, args)
+            use_amp=args.amp,
+            detector_amp=args.detector_amp,
+        )
+        if model.label_names != label_names:
+            raise ValueError(
+                "Training dataset class order differs from the base checkpoint."
+            )
+        args.image_size = model.detector.image_size
+        model.detection_threshold = args.detection_threshold
+        model.mask_threshold = args.mask_threshold
+        if args.head_expansion:
+            expand_mask_head(model, args.head_expansion)
     train_loader = build_dataloader(
         build_dataset(train_split, args, training=True),
         args,
@@ -807,7 +890,11 @@ def main() -> None:
         if args.max_steps is not None and global_step >= args.max_steps:
             break
         configure_stage(model, stage, backbone_parameters)
-        ratio = teacher_ratio(stage, stage_epoch, num_stage_epochs)
+        ratio = (
+            0.0
+            if args.predicted_text_only
+            else teacher_ratio(stage, stage_epoch, num_stage_epochs)
+        )
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         synchronize(device)
