@@ -1,6 +1,6 @@
 # FlowSIS model improvement roadmap
 
-Updated December 10, 2026. Use this file to track findings, experiment priorities,
+Updated December 13, 2026. Use this file to track findings, experiment priorities,
 and implementation decisions. The two current priorities are separating adjacent
 tool instances in the base model and learning when temporal history is reliable.
 Keep [data collection](data-collection-priorities.md) and
@@ -8,6 +8,150 @@ Keep [data collection](data-collection-priorities.md) and
 plans. The coverage figures below describe the audited exports.
 
 ## Findings
+
+### Matched external-baseline development comparison
+
+The copied Wednesday YOLO26m-seg and D-FINE-seg-M bundles share dataset ID
+`f5ff0cb24f2abcfcb92e8ef14bf3bac282214895d792618c17f8be1eec111056`:
+2,953 train, 623 validation and 612 test images/frames. Current local
+`combined-sections` has identical video-frame membership in each split, but
+different still-image assignments. Dev-v5 temporal Dice and custom base AP50
+cannot be compared directly with the bundles' mixed-source union Dice and COCO AP.
+
+Run `bash experiments/train_matched_flowsis.sh` locally for a sequential fresh
+detector, base and ungated temporal-refiner comparison. Preparation reconstructs
+the copied snapshot's exact image hashes, RLE masks and split assignments, matches
+video track IDs by class and exact bitmap, and restores the two missing stills
+from the source image manifest. Training consumes that reconstructed view.
+The runner trains a fresh medium D-FINE detector for 20 epochs, base head for 10,
+then the ungated refiner for 8 × 75 batches with the base frozen. Refined-mask
+fallback is enabled at evaluation. These are the existing FlowSIS recipe's
+budgets, not a convergence or equal-compute claim.
+
+The final `COMPARISON.md` reports shared-evaluator COCO AP/union Dice for the
+three single-frame models, and paired class-aware selected-target video Dice for
+those models plus temporal refined fallback. Video inputs, eligible frames,
+confidence cutoff and missed-target scoring match; temporal history is an
+additional input. This is validation development evidence within recordings,
+with different pretraining/training recipes; test results remain unused. The
+copied D-FINE checkpoint was packaged during training (best epoch 23, history
+through epoch 73), so it is a checkpoint comparison rather than proof of its
+final converged performance.
+
+Baseline inference uses a standalone environment at
+`outputs/benchmarks/matched-baseline-env`, with versions in
+`experiments/matched-baseline-requirements.txt`. D-FINE-seg 0.8.2 requires
+PyTorch >=2.13; the recorded working pair is torch 2.15.0 / torchvision 0.29.2.
+The FlowSIS training environment uses torch 2.12.1 and remains separate.
+Do not inherit its packages or constrain baseline inference to its torch version.
+
+### Dataset size, reference quality, and stability of results
+
+The frozen matched benchmark has 4,188 labeled views across 11 classes. This
+includes 982 stills from 129 capture samples and 3,206 frames from eight
+recordings. Video coverage is limited to forceps, scissors, and mallet. All
+seven evaluation recordings also contribute training frames. No split contains
+empty frames. Validation lacks bone punch, rongeur, and tube positives, and
+test lacks needle holder and retractor positives. All 4,306 instance records
+passed checks for mask size, positive and consistent encoded area, nonempty
+in-bounds boxes, and valid category IDs. Those checks establish annotation
+integrity. Boundary accuracy and visibility conventions need separate review.
+See the
+[frozen benchmark manifest](../../outputs/benchmarks/matched-flowsis-data-f5ff0cb24f2a/snapshot/manifest.json).
+
+On December 12, the active source manifests contained 1,170 reviewed,
+base-valid still images, of which 141 lacked a Sample ID. The accepted video
+labels cover 4,611 frames from nine recordings across four classes, including
+654 newly available needle-holder frames relative to the frozen benchmark.
+All accepted video frames are labeled clear. The most recent acceptance action
+was batch acceptance for 1,110 frames in two recordings. Independently review
+the final evaluation set using a written mask convention and double-label a
+small stratified subset to quantify agreement. Include thin tool tips,
+reflections, hand boundaries, and the ends of propagation intervals.
+
+The refined-fallback run improved on all seven dev-v5 validation recordings
+at the tested checkpoint. Mean paired gain was 1.71 Dice points with equal
+weight per recording, with gains from 0.55 to 3.16 points by recording. These
+results still come from sections of known recordings. Use independent
+single-target sessions within the same acquisition layout for the final
+assessment. To check whether the model ranking survives data growth, compare
+base, history-enabled, and current-frame-only models at two nested training
+sizes selected by whole recording or capture group. Hold validation fixed, use
+matched training and checkpoint-selection rules, and report paired gains by
+recording and variability across seeds. Reserve the untouched test for the
+final evaluation. See the
+[paired per-frame results](../../outputs/experiments/candidate-audit-refined-fallback-seed42/frames.csv).
+
+### Matched comparison results, December 12
+
+Run `outputs/overnight/matched-flowsis-20261212-143833-cIyd5u` completed all
+20 detector, 10 base-head and 8 temporal epochs. Base selection chose epoch 9;
+the temporal model's lowest validation loss was at the last epoch. Training
+finished in about 4 hours 17 minutes. Evaluation initially stopped on a
+low-confidence FlowSIS query with an inverted box extent. The benchmark adapter
+now exports invalid extents as zero area while retaining masks, scores, labels
+and prediction counts. The failing partial outputs were archived and all three
+models were rescored. No retraining or mask postprocessing was applied.
+
+| Model | COCO mask AP, 623 images | Union Dice, 623 images | Selected-target Dice, 472 video frames |
+| --- | ---: | ---: | ---: |
+| YOLO26m-seg | 56.01% | 77.96% | 85.76% |
+| D-FINE-seg-M | 42.50% | 88.56% | 86.80% |
+| FlowSIS base | 69.67% | 92.76% | 93.32% |
+| FlowSIS ungated temporal + refined fallback | Not evaluated | Not evaluated | 94.92% |
+
+The paired video comparison uses identical 640-pixel inputs and scored frame
+IDs, a fixed 0.5 confidence cutoff, class-aware top-score selection and zero
+Dice for missing/wrong-class selections. Refinement gained 1.605 Dice points
+over its own base and improved all seven recordings and 468 of 472 frames.
+The worst decline was 0.173 Dice points. Fallback fired only on nine interval
+starts; no stale-selection fallback was exercised. This cohort does not test
+the difficult stale/absent/multi-target cases needed to assess reliability gates.
+
+The base remains weaker on stills: custom matched Dice was 83.36% for 151
+stills versus 94.75% for 472 video frames. Shared COCO class AP was lowest for
+needleholder (25.9%) and osteotome (37.4%); bonepunch, rongeur and tube have no
+validation positives. Do not confuse custom matched Dice with either Dice
+column above, or custom pooled AP50 with shared COCO AP.
+
+These are positive preliminary results for the supplied checkpoints, using
+exactly matched splits and common scoring. Different pretraining and training
+recipes, one seed and within-recording validation remain limits; D-FINE was
+packaged before its training run finished. Most of the advantage is in the
+base; this comparison does not isolate temporal history from added refinement
+capacity. Keep this frozen run as the control for unfreezing and gate ablations.
+See the [complete comparison](../../outputs/overnight/matched-flowsis-20261212-143833-cIyd5u/COMPARISON.md)
+and [evaluation recovery record](../../outputs/overnight/matched-flowsis-20261212-143833-cIyd5u/comparison/evaluation-recovery.json).
+
+### Freezing is a control, not an established optimal training policy
+
+Older FP32 D-FINE-L experiments on `data/segmentation-dataset` used the same
+initial detector, seed 42, 10 epochs and 266 validation images. Best
+guardrail-qualified matched Dice was 0.91953 for `head:10`, 0.92680 for
+`all:10`, and 0.93258 for `head:5,neck:3,all:2`. See the training logs under
+`outputs/experiments/base-fp32/`. These results favor unfreezing in that older
+setting, rather than establishing frozen-detector training as best.
+
+The later 115-image tool-class validation cohort behaved differently. With
+detector/backbone LRs 1e-5/1e-6, every unfrozen epoch failed detector guardrails.
+Gentle unfreezing at 1e-6/1e-7 achieved 0.68892 matched Dice versus 0.68818 for
+the frozen 10-epoch control, but used 15 epochs and was volatile. See
+`outputs/base/dfine-tool-class-epoch18-{v1,head10-v1,head10neck3all2-v1}/`.
+These are different datasets/models from the current matched benchmark; the
+current medium model's best freezing schedule remains untested.
+
+The scalar-gate comparison kept the complete base frozen in both arms. It
+does not establish whether gating helps with joint mask-head/refiner training,
+or with refined-mask fallback. The existing `--finetune-mask-head` option
+unfreezes only the mask head and requires replay data. `_base_sequence` still
+executes the detector under `no_grad`; full detector adaptation during temporal
+training needs additional implementation.
+
+Test whether adapting the base mask features and logits jointly with the
+refiner makes a learned gate more useful. The
+[staged gate experiment](#retest-the-learned-gate-with-base-adaptation)
+starts with the mask head and extends to detector unfreezing as a separate
+temporal training ablation.
 
 ### Overlap augmentation helps difficult stills
 
@@ -61,6 +205,35 @@ Sources: [runtime query audit](../../outputs/experiments/overlap-review-2026-12-
 
 ## Prioritized TODOs
 
+### Paper scope and criteria for an instance-separation claim
+
+Frame the primary experiment around causal mask refinement for an automatically
+detected target in sterile-processing video. The current within-recording
+development result is 0.9264 selected-target Dice with the ungated refiner and
+refined fallback, versus 0.9096 for its stateless base. Establish whether the
+gain survives on independent recordings against YOLO26m-seg and D-FINE-seg-M on
+the same frames. Include the FlowSIS base, a current-frame-only refiner with the
+same training budget, and the same selection policy wherever applicable. Report
+per-recording Dice, recovery, and latency. Mask propagation, gated recurrent
+flow, and surgical-instrument video segmentation have precedent. The paper's
+contribution depends on what the specific design adds under these controls.
+See [MaskProp](https://openaccess.thecvf.com/content_CVPR_2020/papers/Bertasius_Classifying_Segmenting_and_Tracking_Object_Instances_in_Video_with_Mask_CVPR_2020_paper.pdf),
+[gated recurrent flow propagation](https://mlanthology.org/cvpr/2018/nilsson2018cvpr-semantic/),
+and [surgical-instrument spatiotemporal consistency modeling](https://pmc.ncbi.nlm.nih.gov/articles/PMC12565326/).
+
+Keep multi-tool video separation as future work. The frozen external-baseline
+validation snapshot has seven two-tool stills from one capture and zero
+multi-tool video frames. The challenge clip can illustrate leakage
+qualitatively. For a pilot, extract keyframes spanning separated, touching,
+and occluding tools, including same-class pairs. Annotate every visible tool
+individually using the still-image workflow and keep derived frames grouped by
+source recording. Visible tool masks suffice for this pilot. Pixels occupied
+by hands are outside the visible tool masks, so no hand annotations or
+synthetic videos are required. Add separately captured sessions for a credible
+held-out comparison. Report class-aware mask AP, one-to-one matched Dice with
+misses, and spill onto neighboring tools alongside target recall. Full-video
+identity and recovery claims require reviewed multi-track intervals.
+
 ### P0 Establish the evaluation surface
 
 - [ ] In `flowsis-data`, collect complete independent recordings with same-class
@@ -81,55 +254,450 @@ Sources: [runtime query audit](../../outputs/experiments/overlap-review-2026-12-
   capture session. Avoid drawing confidence intervals from adjacent frames as
   independent observations.
 
-### P1 Test temporal reliability with minimal learned capacity
+### P1 Measure what temporal history adds
 
-- [ ] Rerun the saved dev-v5 temporal model with a base substitution on no
-  selection or a stale selection as an explicit control. Compare against the
-  current and identity runtimes and the strongest standalone base on identical
-  frames. Keep a returning-base-only control separate from any new rule for
-  updating recurrent state. Measure whether gains survive after reset and in
-  recovery windows. Preserve a validated learned visibility policy for
-  distinguishing temporary misses from actual absence.
-- [ ] Align confidence features between training and runtime in a separate
-  ablation. Training currently takes the maximum text-mixture softmax weight,
-  while runtime passes the tracker score sourced from sigmoid detector scores.
-  Log both on the same observations and keep their meanings explicit. Check
-  that query identity, prediction confidence, and observation flags agree on
-  the same staged frames before training variants.
-- [ ] Train a small scalar reliability gate for the existing recurrent refiner.
-  Start with current observation validity, age since the last detection,
-  detector confidence, class agreement, warp validity, and current versus
-  warped mask agreement. Test using the gate for reading history first, then
-  ablate gating the state update to protect against contamination. Initialize
-  the observed path near stateless base. Inject short detection-drop bursts,
-  same-class query swaps, and degraded warps during training. Use real
-  reappearance and disappearance windows as they become available.
-- [ ] Test a bounded attention variant after the scalar baseline. Try a small
-  causal window of per-track history embeddings, such as four or eight entries,
-  with an explicit current-only option and validity masks for missing history.
-  Start with a single attention head and the existing flow-aligned state.
-  Compare last-state only, scalar gating, and attention at matched data and
-  update budgets. Include a shuffled-history or no-history control to test
-  whether the model uses temporal order. Measure memory, latency, and drift
-  over clips of hundreds of frames. Advance attention only if the gain over
-  the scalar gate repeats across seeds and independent recordings, including
-  clean and empty scenes. Attention can rank history entries, while the
-  current-only option lets the model reject the history entirely.
+- [x] Start from the matched base and compare stateless base, tracking with
+  identity refinement, a trained current-frame-only mask refiner, and the
+  ungated recurrent refiner. Match the learned refiners' training budget and
+  correction capacity as closely as practical. The current-frame-only
+  refiner receives only current-frame features and base logits, with no
+  propagated mask, previous-frame features or hidden state. Share detector
+  outputs, selection rules and refined fallback across tracked arms. Score
+  masks on common observed queries with associations held fixed as a diagnostic
+  alongside end-to-end scores with live associations.
+- [ ] Confirm the result on independent recordings. Measure Dice by recording,
+  recovery after gaps and reappearance, drift over full intervals of hundreds
+  of frames, and latency.
 
-### P1 Test overlap augmentation and instance separation
+Run from the repository root in the FlowSIS environment.
 
-- [ ] Compare overlap off, the existing 25% recipe, and one lower-rate or
-  still-biased recipe. Match initial weights, total updates, source sampling,
-  and evaluation thresholds within each seed. Log actual composite frequency,
-  box intersections, and visible fractions by source. Rank by mask AP and
-  matched Dice in each stratum alongside ordinary video quality. Report union
-  Dice as a foreground diagnostic.
-- [ ] Inspect failures with ground-truth matches and prediction overlays. Count
-  missing detections, wrong classes, duplicate queries, and predicted mask
-  pixels assigned to neighboring ground-truth instances. If spill is common,
-  test an instance loss on known visible pixels of other tools, excluding
-  ignore regions and ambiguous pixels. Compare against the unchanged loss at
-  matched compute and check that thin tool parts and boundaries are preserved.
+```bash
+matched=outputs/overnight/matched-flowsis-20261212-143833-cIyd5u
+bash experiments/run_current_frame_refiner.sh \
+  outputs/benchmarks/matched-flowsis-data-f5ff0cb24f2a/training-data \
+  "$matched/training/base/overlap25/best" \
+  outputs/experiments/current-frame-refiner-seed42
+```
+
+The runner trains both refiners from the same initialization with the base
+frozen, eight epochs of 75 training batches, 40 validation batches per epoch,
+and the matched run's clip and corruption recipe. The current-frame arm
+uses current RGB, base features, logits, and observation scores. Its history
+inputs are zero, and it skips the training flow estimator. At inference all
+tracked arms use the same flow-assisted tracker and refined-mask fallback.
+
+Read `comparison.json` for the four runtime Dice scores, paired changes by
+recording and interval position, recovery after consecutive missing or
+wrong-class selections on scored frames, and synchronized median inference
+latency. The oracle comparison scores the same ground-truth-matched current
+queries after the interval start. An empty recovery section means there
+were no qualifying recoveries. Set `EVAL_DATASET` to score a compatible
+independent validation export. The matched clean-video cohort is a
+development comparison.
+
+Budget about 30 minutes on the RTX 5070, with 25–35 minutes as a planning
+range. The saved matched run took about 13 minutes for recurrent training
+and two minutes for a runtime-only pass. The current-frame arm skips
+training flow, and the runner adds three runtime passes and two oracle
+passes. The estimate assumes cached RAFT weights and a similar data-loading
+rate.
+
+#### Seed 42 matched-validation result, December 13
+
+The run completed in 32 minutes 31 seconds with the command above and the
+matched snapshot `f5ff0cb24f2a`. Both refiners completed 600 training batches
+and selected epoch 8 by clean validation loss. The paired report verified
+the same target frames and runtime selections across arms, with nine
+interval-start fallbacks in each tracked arm.
+
+| Arm | Runtime Dice, 472 frames | Observed-query Dice, 463 targets | Tracked inference median |
+| --- | ---: | ---: | ---: |
+| Stateless base | 93.32% | 93.34% | — |
+| Tracking with identity refinement | 93.32% | — | 110.58 ms |
+| Current-frame refiner | 94.49% | 94.49% | 112.64 ms |
+| Recurrent refiner | 94.65% | 94.66% | 112.65 ms |
+
+Current-frame correction delivered 1.17 of the recurrent arm's 1.33 runtime
+Dice points above base (88%). Recurrence added 0.16 points by frame and
+0.07 points with recordings weighted equally. It improved Dice over the
+current-frame head in five of seven recordings, with recording deltas from
+−0.78 to +0.70 points. It also scored below the base on two runtime frames,
+compared with 41 for current-frame refinement. The fixed-query diagnostic
+showed a similar 0.17-point advantage. Both tracked heads still ran RAFT for
+association, and their measured runtime latencies were similar.
+
+There were no stale selections, reviewed empty frames, or qualifying recovery
+events. The longest interval in this split had 151 scored frames. This is
+one seed on recordings seen during training. Carry both learned heads into
+independent validation. Use real gaps and occlusions to measure where history
+helps and where a reliability gate could improve it.
+
+See the [paired comparison](../../outputs/experiments/current-frame-refiner-seed42/comparison.json),
+[current-frame training log](../../outputs/experiments/current-frame-refiner-seed42/train-current.log),
+and [recurrent training log](../../outputs/experiments/current-frame-refiner-seed42/train-recurrent.log).
+
+### P1 Test base-head capacity against the current-frame refiner
+
+Test whether a stronger single-frame base head recovers the gain from the
+saved current-frame refiner. Continue training the existing head as the
+compute and supervision control. Compare it with a residual stage that
+corrects each query's initial logits using current pixel features, and with
+a wider query mask MLP whose added parameter count is matched to the residual
+stage. Both expansions start from the original mask function. The three
+arms share frozen detector weights, training examples, augmentation, mask
+loss, and the whole-validation matched Dice checkpoint rule. Fine-tuning
+uses predicted text conditioning at a learning rate of 5e-5. For the matched
+base, the residual stage adds 17,025 parameters and the wider head adds
+16,929.
+
+```bash
+matched=outputs/overnight/matched-flowsis-20261212-143833-cIyd5u
+bash experiments/run_base_head_capacity.sh \
+  outputs/benchmarks/matched-flowsis-data-f5ff0cb24f2a/training-data \
+  "$matched/training/base/overlap25/best" \
+  outputs/experiments/current-frame-refiner-seed42/current/temporal-best.pt \
+  outputs/experiments/base-head-capacity-seed42
+```
+
+The saved base and saved current-frame refiner are reference checkpoints.
+The evaluator applies the current-frame refiner to the same accepted queries
+without the tracker. All five arms report stateless matched Dice with misses,
+class-aware mask AP50 from detections at or above the 0.5 cutoff, visible-pixel
+recall, neighbor spill, by-capture changes, and batch-one inference latency.
+The latency excludes ground-truth scoring and mask upsampling for metrics.
+Use `comparison.json` to compare with the continued head and each per-arm JSON
+to inspect cohorts. These image metrics and latency use a common stateless
+protocol, distinct from the earlier tracked-video evaluation.
+
+The default matched validation is for development. Use `EVAL_DATASET` for a
+compatible validation export from captures excluded from detector, base, and
+current-frame refiner training. If an expanded head recovers the current-frame
+gain and retains single-tool and cluttered-scene quality, use that stronger
+head in the next paired temporal experiment.
+
+Budget about 90–110 minutes on the RTX 5070 for four epochs per training arm
+and five evaluation passes on the matched dataset. Earlier frozen-head
+training used the same 1,477 batches per epoch and took about 6.7 minutes per
+epoch for the original head and 7.3 minutes for the query-local variant.
+
+### Overnight queue for head capacity and temporal history
+
+```bash
+bash experiments/run_overnight_head_and_history.sh \
+  outputs/experiments/head-and-history-overnight
+```
+
+The queue runs one job at a time. It first compares the saved current-frame
+and recurrent checkpoints under 2-, 5-, and 10-frame detection drops. The
+three arms of the gap-length sweep use windows eligible for the longest
+gap, with the same target, start, and flow. Read `detection-gaps-seed42/comparison.json`
+for Dice during each gap, the first recovery frame, and the first five
+recovery frames. Detailed reports include clean comparisons, recurrent-state
+resets, and paired results by recording. The probe keeps target associations
+fixed and drops detections on visible tools. Real occlusion, tracker failures,
+and false persistence after exit require separate runtime evidence.
+
+The queue then trains the capacity comparison at seeds 42 and 43 and repeats
+the current-frame versus recurrent comparison at seed 43. The capacity seeds
+share the same saved base initialization. Set `CAPACITY_SEED42_RUN` to a
+completed four-epoch seed-42 capacity directory to reuse it. `RESULTS.txt`
+lists the reports after the queue completes. With both capacity seeds, plan
+for about 3½–4½ hours on the RTX 5070 with cached RAFT weights. Reusing
+seed 42 saves about 90–110 minutes.
+
+Use the capacity runs to check whether either expansion beats continued
+training across seeds. If that holds on independent captures, repeat the
+history comparison from the stronger base. Use the drop probe to determine
+whether to investigate propagation during missed observations or recurrent
+state after recovery. Reserve the adapted-gate comparison for a cohort with
+real failure events and reviewed absence.
+
+#### Overnight results, December 13
+
+The [overnight queue](../../outputs/experiments/head-and-history-overnight/RESULTS.txt)
+completed in about 3 hours 47 minutes. Both capacity seeds completed four
+epochs per arm with byte-identical detector weights. Evaluation used 630
+targets in 623 images, including 472 video targets across seven recordings.
+The remaining targets span 22 still-image capture groups. All seven
+multi-tool stills came from one capture.
+
+| Capacity arm | Seed 42 matched Dice | Seed 43 matched Dice |
+| --- | ---: | ---: |
+| Saved base | 91.73% | 91.73% |
+| Continued head | 91.65% | 91.89% |
+| Integrated residual head | 91.29% | 91.39% |
+| Wider head | 91.41% | 91.62% |
+| Saved base with current-frame refiner | 90.85% | 90.85% |
+
+Both expansions trailed continued training in pooled matched Dice and
+mask AP50 at both seeds. The capture-weighted Dice changes varied around
+zero. The residual head reduced multi-tool neighbor spill versus continued
+training in both seeds (7.15% to 6.19% and 8.05% to 6.26%), while both
+seeds lost video Dice and single-tool visible-pixel recall. Keep the saved
+base as the reference for recurrence. Disentangle evaluation protocols
+before trying another expansion. The saved current-frame refiner gained
+Dice in the tracked video protocol and lost Dice in the stateless
+capacity protocol, including on its video subset (94.74% to 93.81%).
+The protocols differ in RGB and mask resizing and in query selection and
+matching. Do the next head/refiner comparison on common pixel tensors,
+target masks, queries, and thresholds.
+
+A CPU diagnostic scored 21 video frames, three per recording, with the same
+top-score query rule while crossing Lanczos and bilinear RGB resizing with
+PIL nearest and PyTorch nearest target-mask resizing. The current-frame
+gain was −0.44 points with Lanczos RGB and PIL masks, +1.37 with Lanczos RGB
+and PyTorch masks, −0.73 with bilinear RGB and PIL masks, and +1.00 with
+bilinear RGB and PyTorch masks. Changing only the target resize reversed
+the sign with either RGB input. Verify image and mask coordinate alignment
+against the original annotations before standardizing the evaluator.
+
+On the same 472 runtime video frames, seed 43 reproduced the small
+positive history gain. Current-frame and recurrent Dice were 94.56% and
+94.93%. The recurrent gain was 0.37 points by frame and 0.32 points with
+recordings weighted equally, with improvements on all seven recordings.
+Seed 42 gave 0.16 and 0.07 points respectively. The scores are from the same
+development recordings across the two seeds.
+
+| Missing observations | Current-frame Dice during gap | Recurrent Dice during gap |
+| --- | ---: | ---: |
+| 2 frames | 86.18% | 85.56% |
+| 5 frames | 86.23% | 83.17% |
+| 10 frames | 86.16% | 82.13% |
+
+The gap probe reused 17 starts across seven recordings. Recurrence led by
+1.74 Dice points on the first dropped frame and trailed from the second
+frame onward on average. On the ten-frame drops its mean Dice fell below the
+current-frame result in every recording. In the five frames after detections
+returned, recurrent Dice was within 0.02 points of its clean run at all
+three lengths. Resetting state gave negligible recovery gains. The diagnostic
+kept the tool visible and its association fixed. It points to mask quality
+during consecutive misses as the next reliability question. Use independent
+recordings with real misses and exits before selecting a history gate.
+
+See the [capacity seed 42](../../outputs/experiments/head-and-history-overnight/base-head-capacity-seed42/comparison.json),
+[capacity seed 43](../../outputs/experiments/head-and-history-overnight/base-head-capacity-seed43/comparison.json),
+[history seed 43](../../outputs/experiments/head-and-history-overnight/current-frame-refiner-seed43/comparison.json),
+and [detection-gap](../../outputs/experiments/head-and-history-overnight/detection-gaps-seed42/comparison.json)
+reports.
+
+#### Re-score the saved checkpoints on the original mask grid
+
+```bash
+python -m experiments.evaluate_aligned_refiners \
+  --output-dir outputs/experiments/aligned-refiners-seed43
+```
+
+The evaluator uses the original base, continued head, current-frame refiner,
+and recurrent refiner from seed 43 by default. Use `--seed 42` with a new
+output directory for the other saved pair. A single frozen detector, tracker,
+and fallback policy supply the same selection to all arms. The detector
+receives one RGB tensor per frame, and both learned refiners use the same
+frame and flow. All four arms project mask logits directly to the original
+center-cropped annotation grid. Size checks confirm that source masks and
+ignore regions match the decoded frame before applying the common crop.
+The existing training and historical evaluation resize paths are separate.
+
+`comparison.json` reports overall Dice, results by recording, and visible
+target Dice split into observed, detector-miss, and selection-miss frames.
+A detector miss means no accepted correct-class query overlaps the target
+box at IoU 0.5 with the evaluation threshold and candidate limit. The
+report records gaps after a valid observation, the next five recovery
+frames, and selected foreground on annotated occlusions and reviewed
+empty intervals. Reviewed empties directly following annotated presence
+are reported as exit proxies. Dice covers one visible target with a valid
+mask, and `frames.csv` records the shared selected query and track.
+
+For independent recordings, pass `--dataset-path` for the reviewed export,
+`--training-dataset` for the actual training manifest, and
+`--require-independent` to reject overlapping recording, capture, sample,
+video-path, or image identifiers available in both exports. The existing
+combined validation and test exports audited on December 13 had no video
+recordings outside the matched training recording and capture IDs. Collect
+and review independent single-target intervals that include real misses,
+occlusions, reappearance, and empty time after exit before evaluating the
+reliability-gate hypothesis.
+
+##### Native-grid result, seed 43
+
+The [aligned comparison](../../outputs/experiments/aligned-refiners-seed43/comparison.json)
+scored all 472 paired validation frames from seven recordings, with split
+fingerprint `af838c3f009a1c27`. The frame keys, selected query IDs, and
+selected track IDs match the earlier tracked seed-43 evaluation on every
+frame.
+
+| Arm | Native-grid Dice | Change from saved base |
+| --- | ---: | ---: |
+| Saved base | 94.75% | — |
+| Continued head | 94.65% | −0.10 points |
+| Current-frame refiner | 94.16% | −0.59 points |
+| Recurrent refiner | 94.55% | −0.20 points |
+
+The native-grid result reverses the earlier refiners' improvement over the
+base on this clean cohort. Recurrence still beats current-frame refinement
+by 0.39 Dice points, or 0.32 points with recordings weighted equally. The
+recurrent arm beats the current-frame arm in all seven recordings and 413 of
+472 frames. The continued head trails the base when weighting frames and
+leads by 0.15 points when weighting recordings equally. Keep the saved base
+as the reference checkpoint.
+
+The recurrent mask beat the saved base on 177 of 472 frames. A ground-truth
+oracle choosing between those two saved masks on each frame would reach 95.08%
+Dice, 0.33 points above the base. This estimates the headroom of an output-only
+selector over those two candidates on this cohort. See the
+[paired frame scores](../../outputs/experiments/aligned-refiners-seed43/frames.csv).
+
+Every scored target had a localized current observation. These recordings
+were seen in training, and there were no real gaps, annotated occlusions,
+recovery events, or reviewed empty frames. Re-score the saved arms on
+independent recordings with reviewed failures and native annotation masks
+while developing the supervision ablation below. Defer head expansion and
+another learned fallback sweep until the independent comparison identifies a
+failure mode and the candidate audit measures its headroom.
+
+### P1 Align temporal supervision and preserve strong base masks
+
+- [ ] Retrain the existing recurrent architecture with native-grid supervision.
+  Project mask logits directly to the original cropped annotation grid using
+  the evaluator's projection, and apply the native ignore mask to the loss.
+  Compare with the current training path, which resizes reference masks to the
+  input size and then to the logit size. Match the frozen base, initialization,
+  sampled clips, corruption draws, and optimizer updates. Check alignment on
+  thin and diagonal masks and at crop edges. Evaluate both checkpoints on the
+  native grid and report Dice, boundary F1, and recall on annotated thin tips.
+- [ ] With aligned supervision, train a bounded spatial residual initialized
+  to reproduce the frozen base logits exactly on observed frames. Penalize
+  corrections where the base is already confidently correct against the
+  training label. Compare the recurrent arm with and without this retention
+  term and train a current-frame-only arm with the same residual and loss.
+  Report the numbers of improved and regressed masks and the sizes of their
+  changes on the same observed queries. Keep the runtime fallback fixed.
+- [ ] Compare the selected recipes against both the frozen base and the
+  matched current-frame-only model on held-out recordings. Run fixed-query
+  diagnostics and end-to-end runtime scoring. Report recording-weighted paired
+  Dice with uncertainty by recording, alongside results for clean observations,
+  real gaps, reappearance, same-class overlap, and reviewed exits. Report
+  foreground on reviewed empties and inference latency. Repeat the promising
+  pair with a second seed before freezing the recipe for the final test.
+
+### P1 Train and evaluate through sustained detection gaps
+
+- [ ] Compare the existing two-frame drop sampler with explicit 2-, 5-, and
+  10-frame contiguous drops after a valid observation. Use the same clip
+  geometry in both arms, with enough context for the full drop and recovery.
+  Match the update budget and missed-observation rate as closely as practical
+  and log realized gaps by length. Use the existing paired gap probe to measure
+  per-offset Dice, Dice on the first five frames after recovery, and the clean
+  control. Validate on real misses, occlusions, reappearance, and reviewed
+  exits before choosing a recipe.
+- [ ] If mask quality still degrades during gaps, add one cached tool embedding
+  from the last reliable observation alongside the rolling state. Use the
+  embedding to read current spatial features and predict the visible mask.
+  Train visibility through occlusion and exit, and compare with the rolling
+  model under the same sampler and update budget. Score recovery delay, mask
+  spill and identity switches near similar tools, false persistence after
+  exit, and drift over full intervals. Measure latency and memory before adding
+  more anchors. See [Cutie's object-level memory](https://openaccess.thecvf.com/content/CVPR2024/papers/Cheng_Putting_the_Object_Back_into_Video_Object_Segmentation_CVPR_2024_paper.pdf).
+
+### Development retraining budget after a dataset rebuild
+
+Freeze validation by recording and capture session, and reserve the final test
+split before training. Verify that reused checkpoints never saw the selected
+held-out groups. If the extra data is all held-out evaluation footage, score
+the saved models first. Keep the external YOLO26m-seg and D-FINE-seg-M runs as
+historical references during FlowSIS development. Retrain and score both for
+the paper on the final frozen dataset with the shared evaluator. FlowSIS's
+internal D-FINE detector is a separate checkpoint decision.
+
+| What the rebuild changes | First development run on the RTX 5070 |
+| --- | --- |
+| Adds temporal training clips and the current base still localizes the tools | Freeze the saved detector and base. Budget 30–45 minutes for one paired current-frame/recurrent run and native-grid validation. |
+| Adds mask examples for clutter or overlap and the detector still localizes the tools | Reuse the detector and train one base head for 10 epochs, then rerun the paired refiners. Budget about 2–2½ hours for a modestly larger export. |
+| Adds classes or exposes weak detector recall or class assignment | Refresh the internal detector for 20 epochs, the base head for 10, and the paired refiners. Budget about 4½–5½ hours for a modestly larger export. |
+
+Start temporal screening at 8 × 75 training batches per arm, with 40
+validation batches per epoch and full native-grid validation. Use that budget
+for the aligned-supervision control and matched variants. Repeat the promising
+pair at a second seed before expanding the sweep. If both arms are still
+improving at the last checkpoint, or the rebuilt export has substantially more
+training recordings, compare both at 1,200 updates. Log sampled clips by
+recording and realized failure events. Fixed-step temporal training does not
+automatically give each new recording sufficient exposure. Detector and base
+epochs typically take longer as their training views and batches increase.
+
+The previous 600-update pair took 32 minutes 31 seconds including evaluation.
+On the matched snapshot with 2,953 training views, detector training took
+2 hours 34 minutes and base-head training took 1 hour 22 minutes before their
+evaluation passes. These estimates assume comparable image and clip sizes,
+cached weights, and one job at a time. Profile the first epoch for native-grid
+loss and longer-gap clips since their training cost has yet to be measured.
+The timing ranges exclude dataset rebuilding and external benchmark runs.
+See the [paired run](#seed-42-matched-validation-result-december-13) and
+[matched training timings](../../outputs/overnight/matched-flowsis-20261212-143833-cIyd5u/training/REPORT.md#stage-outcomes).
+
+### P2 Architecture follow-ups on independent captures
+
+#### Retest the learned gate with base adaptation
+
+Use the history ablation to interpret the clean-video baseline. Prioritize the
+gate comparison once independent recordings cover stale detections, occlusions,
+and exits. The matched clean-video run exercised fallback only at startup.
+
+- [ ] Run a 2 × 2 comparison from the same matched base checkpoint. Cross the
+  frozen versus fine-tuned mask head with the ungated versus learned scalar
+  gate. Use `--finetune-mask-head` with still-image replay in the adapted arms
+  and freeze the detector in all four. Initialize shared refiner weights
+  identically within each seed. Match clip order, flow, corruption draws,
+  temporal updates, checkpoint selection and refined fallback across arms.
+  Use the same replay and learning rates in both adapted arms. Use runtime-style
+  detector scores in all arms and check that score, observation and age
+  inputs agree between training and inference on staged clips.
+- [ ] Estimate the gate gain within each freezing policy and the change in
+  that gain with adaptation. Compare with a fixed propagation multiplier
+  chosen on development data and bypass the gate at inference on the trained
+  checkpoint. Score each exported base head by itself to measure still-mask
+  retention and how much improvement it contributes before refinement.
+  Evaluate independent recordings with real detection gaps, occlusions,
+  same-class confusion, exits and reviewed empty frames. Report paired
+  per-recording Dice, recovery delay, false persistence and realized
+  corruption counts. Repeat across seeds and select on development validation.
+- [ ] Next test gradual unfreezing during temporal training. Warm up the
+  refiner with the base frozen, then unfreeze the mask head at a lower learning
+  rate. If detector adaptation merits its cost, release the detector neck
+  next and test the backbone last. Pair learned-gate and ungated runs at each
+  tested schedule. Compare a staged schedule with a from-start schedule for
+  the same trainable modules under the same total temporal budget. Detector
+  stages require lifting the unconditional `no_grad` in `_base_sequence`
+  for those stages, adding the trainable parameters to the optimizer and
+  retaining detection supervision on replay. Monitor box AP and target recall
+  as well as mask quality. Keep any detector unfreezing during standalone
+  base training as a separate ablation.
+
+#### Re-evaluate query-local masks on clutter
+
+- [ ] Re-score the saved baseline, stronger-prior, and query-local arms once
+  labeled capture-held-out keyframes are available. The first run showed lower
+  spill on three intersecting-box stills and higher spill on separated tools
+  from the same capture. Include same-class pairs, both box-overlap strata,
+  and single-tool controls. Compare spill, visible-pixel recall, matched Dice,
+  mask AP50, and boundary quality by capture. The saved arms can be evaluated
+  as soon as labels are ready, alongside the temporal work.
+- [ ] Keep the existing head as the default. If the overlap benefit repeats
+  and spill persists around correctly localized queries, test the neighbor-pixel
+  loss with detector weights and augmentation fixed. Exclude ignored and
+  ambiguous pixels. If the overlap gain holds and single-tool recall is
+  preserved, repeat across seeds and profile latency before promoting the head.
+  Compare changes to overlap augmentation in a separate ablation at matched
+  updates and source sampling.
+
+#### Later temporal architecture tests
+
+Use the candidate audit on independently captured cluttered recordings to
+choose between learned association, better gap masks and a reliability-conditioned
+state update. Test a write gate if wrong associations or longer gaps contaminate
+subsequent predictions. Test a bounded causal attention window if older clean
+states improve recovery over the most recent state. Compare against the
+last-state refiner at matched training budgets and measure latency, memory and
+drift over full recordings.
 
 ## Experiment record
 
@@ -203,13 +771,12 @@ video frames in the cohort. See the [paired comparison](../../outputs/experiment
 [baseline training log](../../outputs/experiments/history-gate-seed42/train-baseline.log), and
 [gated training log](../../outputs/experiments/history-gate-seed42/train-gated.log).
 
-Decision: defer attention. Carry the ungated refiner with fallback forward as a
-control for independent validation. First measure true disappearance versus
-temporary detection gaps and wrong same-class associations. For a learned
-follow-up, compare the current detection with the propagated track as two
-candidate outputs, using paired quality targets during training. Use a constant
-propagation multiplier as a control if revisiting the scalar gate. Revisit a
-longer history only if older clean states demonstrably improve recovery.
+Carry the ungated refiner with fallback forward as a control for independent
+validation and the gate experiment with base adaptation. Measure true
+disappearance, temporary detection gaps and wrong same-class associations.
+The candidate audit below estimates how much a learned selector could gain
+from the current and propagated masks. Revisit a longer history if older clean
+states improve recovery.
 
 ### Recovery audit after stale selections
 
@@ -454,6 +1021,135 @@ training a learned matcher on these outputs. See the
 [isolated masks](../../outputs/challenge/diagnostic-2026-12-11/isolated-candidates.jpg),
 [replay data](../../outputs/challenge/diagnostic-2026-12-11/replay.json), and
 [query boxes](../../outputs/challenge/diagnostic-2026-12-11/query-boxes.json).
+
+### Stronger box-prior pilot
+
+The mask head already adds a soft box prior to each query's logits. This
+same-checkpoint experiment multiplies the saved prior strength by four
+(0.319 to 1.275) and holds detector outputs, query matching, and thresholds
+fixed. Run the dev-v5 seed 43 overlap25 comparison on all 14 labeled
+multi-tool validation stills:
+
+```bash
+python -m flowsis.cli.eval.ablate_base \
+  --model-path outputs/overnight/dev-v5-seed43/base/overlap25/best \
+  --dataset-path ../flowsis-data/exports/combined-dev-sections-coarse-v5 \
+  --split validation --conditions baseline stronger_box_prior \
+  --multi-tool-only --device cpu --no-amp --num-workers 0 \
+  --output-path outputs/experiments/instance-separation/box-prior-v5-validation-multi.json
+```
+
+| Cohort | Images | Matched Dice, saved → stronger | Mask AP50, saved → stronger | Union Dice, saved → stronger |
+| --- | ---: | ---: | ---: | ---: |
+| All multi-tool stills | 14 | 0.546 → 0.573 | 0.033 → 0.174 | 0.921 → 0.923 |
+| Intersecting ground-truth boxes | 9 | 0.554 → 0.569 | 0.061 → 0.166 | 0.920 → 0.923 |
+| Separate ground-truth boxes | 5 | 0.531 → 0.580 | 0.014 → 0.234 | 0.921 → 0.923 |
+| Sampled single-tool controls | 28 | 0.834 → 0.833 | 0.831 → 0.795 | 0.935 → 0.933 |
+
+These are development results from FlowSIS's base evaluator and compare two
+settings of one checkpoint. The 14 stills represent two captures, with six
+images of two scissors and eight images of forceps alongside a suction tube.
+Matched Dice for the same-class scissors pair rose from 0.632 to 0.668.
+The single-tool control used one still per sampled capture (14 captures, seed
+42) and two frames per recording (seven recordings, at the one-third and
+two-thirds positions among eligible frames). Its lower mask AP50 argues for
+keeping the stronger prior as an experimental control. See the
+[multi-tool ablation](../../outputs/experiments/instance-separation/box-prior-v5-validation-multi.json)
+and [single-tool control](../../outputs/experiments/instance-separation/box-prior-v5-validation-single-control.json).
+
+On the same 24 challenge frames as the earlier replay, median duplicate
+coverage of the predicted union fell
+from 79.5% to 55.6%, and median IoU between the two highest-scoring masks fell
+from 0.597 to 0.231. Median union area also fell from 19,703 to 17,882 pixels.
+With no reference masks, the area loss could include both spill and real tool
+pixels. See the [challenge measurements](../../outputs/experiments/instance-separation/box-prior-challenge-unlabeled.json).
+
+A query-specific mask head trained with an explicit penalty for assigning
+pixels of other visible tools to the matched query is a candidate when spill
+persists. Compare at fixed detector weights and training budget, and track
+visible-target recall to catch erosion of thin tips.
+
+### Query-local mask head experiment
+
+The opt-in head samples a 4 × 4 feature grid inside each expanded detector
+box and uses the query's mask embedding to pool sampled features. A
+zero-initialized projection adds the pooled appearance to the existing mask
+embedding. The resulting embedding still scores the whole image, including
+pixels beyond the sampled box. The runner trains both heads from the same
+shared-weight initialization with a frozen detector and the matched run's
+head-only training recipe.
+
+```bash
+matched=outputs/overnight/matched-flowsis-20261212-143833-cIyd5u
+bash experiments/run_query_local_masks.sh \
+  outputs/benchmarks/matched-flowsis-data-f5ff0cb24f2a/training-data \
+  "$matched/training/detector-training/checkpoint-028063" \
+  "$matched/training/prompts/embeddings" \
+  outputs/experiments/instance-separation/query-local-seed42
+```
+
+The runner scores both trained checkpoints plus the baseline with its soft box
+prior multiplied by four. It writes `multi-tool.json` and `single-tool.json`
+with class-aware mask AP50, matched Dice and boundary F1. The instance audit
+reports missing and wrong-class boxes at IoU 0.5, duplicate accepted masks,
+visible-pixel recall including misses, and the fraction of localized matched
+mask pixels that spill onto other annotated tools. Neighbor spill excludes
+pixels also labeled as part of the matched target. The audit includes
+overlapping and same-class multi-tool cohorts where available. Use
+`PROFILE_VIDEO=challenge.mp4` to measure end-to-end inference latency for
+both trained heads on the same frames.
+
+Rerunning the 14-still dev-v5 box-prior pilot with `--instance-diagnostics`
+found 20 localized matches out of 28 targets in both arms, with one missing
+box and seven wrong-class boxes. The stronger prior reduced neighbor spill
+from 30.5% to 25.6% of localized mask pixels and reduced visible-pixel recall
+from 71.4% to 70.8%. This is the two-capture development cohort.
+
+The matched snapshot has only seven multi-tool validation stills from one
+capture. Use this run for development and supply `EVAL_DATASET` with a
+validation export whose captures were excluded from detector and mask training.
+Keep the class order and include labeled single-tool and cluttered examples
+for both cohort reports. Record the capture counts along with the scores and
+repeat the pair with a second seed.
+
+#### Seed 42 matched-validation result
+
+Both arms completed ten head-only epochs with 14,770 batches each. The training
+manifests record revision `1c145fe` with local changes. The two selected
+checkpoints contain byte-identical detector weights. Whole-validation matched
+Dice selected epoch 8 for the baseline (91.49%) and epoch 9 for the query-local
+head (91.33%). The stronger prior uses the selected baseline checkpoint.
+Both reports score validation at 0.5 detection and mask thresholds.
+
+| Evaluation metric | Baseline | Stronger prior | Query-local |
+| --- | ---: | ---: | ---: |
+| Multi-tool mask AP50 | 51.17% | 63.43% | 56.95% |
+| Multi-tool matched Dice | 78.89% | 79.79% | 79.97% |
+| Multi-tool neighbor spill | 11.64% | 8.60% | 14.12% |
+| Multi-tool visible-pixel recall | 79.82% | 79.16% | 82.91% |
+| Intersecting-box neighbor spill, 3 stills | 13.87% | 13.56% | 3.58% |
+| Separate-box neighbor spill, 4 stills | 10.57% | 6.11% | 18.29% |
+| Single-tool matched Dice | 91.78% | 91.82% | 91.59% |
+| Single-tool visible-pixel recall | 94.95% | 94.62% | 92.19% |
+
+On the three intersecting-box stills, matched Dice rose from 69.05% to 74.22%
+with the query-local head, and spill fell from 1,353 pixels to 331. On the
+four separate-box stills, spill rose from 2,156 pixels to 4,265. All arms
+had 12 localized matches, one missed box, and one wrong-class box across
+the 14 multi-tool targets. All seven stills show a needle holder and an
+osteotome from one capture. The 616 single-tool views include frames from
+recordings seen in training. This run has no inference latency profile.
+
+Keep the baseline as the default and retain both variants for a paired
+re-evaluation on capture-held-out data. Include same-class pairs and both box
+overlap strata. If the query-local head again helps intersecting tools while
+increasing spill elsewhere, test the neighbor-pixel loss with single-tool
+visible-pixel recall as a retention metric.
+
+See the [multi-tool report](../../outputs/experiments/instance-separation/query-local-seed42/multi-tool.json)
+and [single-tool report](../../outputs/experiments/instance-separation/query-local-seed42/single-tool.json).
+Their evaluated cohort fingerprints are `ff8fbd8496d4b05f` and
+`e4ce3589fd79c9eb`, respectively.
 
 For each run, add the hypothesis, status, exact command, code revision, dataset
 fingerprint and split, seed, checkpoint paths, matched baselines, results by
