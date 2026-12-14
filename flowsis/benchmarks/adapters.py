@@ -85,15 +85,22 @@ class FlowSISAdapter:
         outputs = self.model.infer(
             images, detection_threshold=self.cutoff, max_detections=self.limit
         )
-        return [
-            tensor_prediction(
-                output.instances.boxes,
-                output.instances.labels,
-                output.instances.scores,
-                output.instances.mask_logits.sigmoid() >= self.mask_threshold,
+        predictions = []
+        for output in outputs:
+            boxes = output.instances.boxes.clone()
+            # Low-confidence D-FINE queries can have negative box extents.
+            # Export those extents as zero area, retaining every mask and score
+            # so invalid boxes do not silently remove mask false positives.
+            boxes[:, 2:] = torch.maximum(boxes[:, 2:], boxes[:, :2])
+            predictions.append(
+                tensor_prediction(
+                    boxes,
+                    output.instances.labels,
+                    output.instances.scores,
+                    output.instances.mask_logits.sigmoid() >= self.mask_threshold,
+                )
             )
-            for output in outputs
-        ]
+        return predictions
 
 
 class YoloAdapter:
