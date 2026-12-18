@@ -62,7 +62,7 @@ def sample_rotation_angle(
 
 
 def rotation_augment(example: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    rng = init_rng(kwargs.get("rng", None), kwargs.get("seed", None))
+    rng = init_rng(kwargs.pop("rng", None), kwargs.pop("seed", None))
 
     img: Image.Image = example["image"]
     objects = example["objects"]

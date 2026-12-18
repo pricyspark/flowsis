@@ -131,7 +131,7 @@ def test_checkpoint_embeds_prompts(tmp_path: Path) -> None:
     )
 
 
-@pytest.mark.parametrize("expansion", ["residual", "wide"])
+@pytest.mark.parametrize("expansion", ["residual", "wide", "relative", "competitor"])
 def test_expanded_head_starts_at_base_and_round_trips(
     expansion: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -149,6 +149,10 @@ def test_expanded_head_starts_at_base_and_round_trips(
         residual = model.head.mask_residual
         assert residual is not None
         assert residual.strength.weight.grad.abs().sum() > 0
+    elif expansion in ("relative", "competitor"):
+        relative = model.head.relative_mask_residual
+        assert relative is not None
+        assert relative.query_projection.weight.grad.abs().sum() > 0
     else:
         final = model.head.query_text_fusion.mask_mlp[-1]
         assert final.weight.grad[:, 32:].abs().sum() > 0

@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from flowsis.pretrained import DetectorFeatureOutput
 
 TextConditioning = Literal["frozen", "learned", "none"]
+RelativeMaskContext = Literal["none", "own", "competitor"]
 
 
 def _group_count(channels: int) -> int:
@@ -265,6 +266,73 @@ class MaskResidual(nn.Module):
         return logits + 5.0 * self.strength(queries).tanh().unsqueeze(-1) * delta
 
 
+class QueryRelativeMaskResidual(nn.Module):
+    """Learn spatially varying query/appearance affinities in box coordinates."""
+
+    def __init__(
+        self, mask_dim: int, width: int, context: RelativeMaskContext = "none"
+    ) -> None:
+        super().__init__()
+        self.context = context
+        self.pixel_projection = nn.Conv2d(mask_dim, width, 1)
+        self.query_projection = nn.Linear(
+            mask_dim, (4 if context == "none" else 5) * width
+        )
+        nn.init.zeros_(self.query_projection.weight)
+        nn.init.zeros_(self.query_projection.bias)
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        pixels: torch.Tensor,
+        queries: torch.Tensor,
+        boxes: torch.Tensor,
+        query_scores: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        features = self.pixel_projection(F.avg_pool2d(pixels, 2, ceil_mode=True))
+        height, width = features.shape[-2:]
+        valid = boxes.isfinite().all(dim=-1) & (boxes[..., 2:] > 0).all(dim=-1)
+        boxes = torch.where(valid[..., None], boxes, 0.0).float()
+        cx, cy, bw, bh = boxes.unbind(dim=-1)
+        x = (torch.arange(width, device=boxes.device) + 0.5) / width
+        y = (torch.arange(height, device=boxes.device) + 0.5) / height
+        dx = ((x - cx[..., None]) / bw[..., None].clamp_min(1e-4)).clamp(-2, 2)
+        dy = ((y - cy[..., None]) / bh[..., None].clamp_min(1e-4)).clamp(-2, 2)
+        dx = dx.unsqueeze(-2).to(features.dtype)
+        dy = dy.unsqueeze(-1).to(features.dtype)
+        spatial_bases = [dx, dy, dx.square(), dy.square()]
+        if self.context != "none":
+            if query_scores is None:
+                raise ValueError("Spatial mask context requires detector scores.")
+            with torch.no_grad():
+                support = F.avg_pool2d(logits, 2, ceil_mode=True).sigmoid()
+                support = support * (-2 * (spatial_bases[2] + spatial_bases[3])).exp()
+                support = support * query_scores.to(support.dtype)[..., None, None]
+                support = torch.where(valid[..., None, None], support, 0.0)
+                if self.context == "competitor" and support.shape[1] > 1:
+                    # The strongest other query at each pixel can be found
+                    # from only the two highest supports, excluding self.
+                    values, indices = support.topk(2, dim=1)
+                    query_ids = torch.arange(
+                        support.shape[1], device=support.device
+                    ).view(1, -1, 1, 1)
+                    other = torch.where(
+                        indices[:, :1] == query_ids, values[:, 1:2], values[:, :1]
+                    )
+                    support = support - other
+            spatial_bases.append(support.to(features.dtype))
+        weights = self.query_projection(queries).chunk(len(spatial_bases), dim=-1)
+        # Contract the shared features before applying each spatial basis.
+        # This avoids materializing a query-by-channel-by-pixel feature tensor.
+        delta = torch.einsum("bqd,bdhw->bqhw", weights[0], features) * dx
+        for weight, basis in zip(weights[1:], spatial_bases[1:]):
+            delta = delta + torch.einsum("bqd,bdhw->bqhw", weight, features) * basis
+        delta = torch.where(valid[..., None, None], delta, 0.0)
+        return logits + F.interpolate(
+            delta, size=logits.shape[-2:], mode="bilinear", align_corners=False
+        )
+
+
 class SetMaskHead(nn.Module):
     def __init__(
         self,
@@ -285,9 +353,11 @@ class SetMaskHead(nn.Module):
         use_query_local_features: bool = False,
         mask_residual_width: int = 0,
         mask_mlp_extra: int = 0,
+        relative_mask_width: int = 0,
+        relative_mask_context: RelativeMaskContext = "none",
     ) -> None:
         super().__init__()
-        if min(mask_residual_width, mask_mlp_extra) < 0:
+        if min(mask_residual_width, mask_mlp_extra, relative_mask_width) < 0:
             raise ValueError("Mask expansion dimensions must be non-negative.")
         if box_expansion <= 0.0 or box_sharpness <= 0.0:
             raise ValueError("Box expansion and sharpness must be positive.")
@@ -327,6 +397,13 @@ class SetMaskHead(nn.Module):
         )
         self.mask_residual = (
             MaskResidual(mask_dim, mask_residual_width) if mask_residual_width else None
+        )
+        self.relative_mask_residual = (
+            QueryRelativeMaskResidual(
+                mask_dim, relative_mask_width, relative_mask_context
+            )
+            if relative_mask_width
+            else None
         )
 
     @property
@@ -445,6 +522,14 @@ class SetMaskHead(nn.Module):
         if self.mask_residual is not None:
             mask_logits = self.mask_residual(
                 mask_logits, pixel_features, mask_embeddings
+            )
+        if self.relative_mask_residual is not None:
+            mask_logits = self.relative_mask_residual(
+                mask_logits,
+                pixel_features,
+                mask_embeddings,
+                detector.query_boxes,
+                detector.query_logits.sigmoid().amax(dim=-1),
             )
         return SetMaskOutput(
             mask_logits=mask_logits,

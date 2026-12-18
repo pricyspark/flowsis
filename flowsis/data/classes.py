@@ -3,7 +3,7 @@ import numpy as np
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Protocol
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, get_worker_info
 
 from flowsis.utils.common import init_rng
 
@@ -130,6 +130,7 @@ class PreparedDataset(Dataset):
         copy_examples: bool = True,
         context_factory: type[SampleContext] = SampleContext,
         seed: int | None = None,
+        augmentation_seed: int | None = None,
     ) -> None:
         self.base_dataset = base_dataset
         self.loader = loader
@@ -137,6 +138,8 @@ class PreparedDataset(Dataset):
         self.copy_examples = copy_examples
         self.context_factory = context_factory
         self.seed = seed
+        self.augmentation_seed = augmentation_seed
+        self._augmentation_rng: np.random.Generator | None = None
 
     def __len__(self) -> int:
         return len(self.base_dataset)
@@ -170,5 +173,18 @@ class PreparedDataset(Dataset):
             return example
 
         context = self.build_context(idx)
-        augmented = self.augment(example, context=context)
+        if self.augmentation_seed is not None:
+            if self._augmentation_rng is None:
+                worker = get_worker_info()
+                seed = (
+                    self.augmentation_seed
+                    if worker is None
+                    else [self.augmentation_seed, worker.seed]
+                )
+                self._augmentation_rng = np.random.default_rng(seed)
+            augmented = self.augment(
+                example, context=context, rng=self._augmentation_rng
+            )
+        else:
+            augmented = self.augment(example, context=context)
         return example if augmented is None else augmented

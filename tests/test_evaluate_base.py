@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from flowsis.cli.eval.evaluate_base import (
+    _mask_separation_diagnostics,
     _precision_recall_curve,
     evaluate_model_with_curves,
     write_precision_recall_curves,
@@ -180,6 +181,9 @@ def test_instance_diagnostics_count_exclusive_neighbor_spill_and_misses(
     assert overlapping["neighbor_spill_pixels"] == 20
     assert overlapping["neighbor_spill_fraction"] == pytest.approx(20 / 92)
     assert overlapping["visible_pixel_recall"] == 1.0
+    assert overlapping["merged_images"] == 1
+    assert overlapping["merged_queries"] == 1
+    assert diagnostics["nonoverlapping_multi"]["class_independent_matched_dice"] == 1.0
     assert diagnostics["multi"]["wrong_class_box_targets"] == 2
     assert (
         diagnostics["multi"]["wrong_class_box_targets"]
@@ -187,6 +191,17 @@ def test_instance_diagnostics_count_exclusive_neighbor_spill_and_misses(
     )
     assert diagnostics["nonoverlapping_multi"]["neighbor_spill_fraction"] is None
     assert diagnostics["all"]["visible_pixel_recall"] == pytest.approx(88 / 96)
+
+
+def test_mask_separation_counts_unmatched_targets_as_zero() -> None:
+    targets = torch.tensor([[[1, 0]], [[0, 1]]], dtype=torch.bool)
+    dice_sum, merged = _mask_separation_diagnostics(
+        targets.any(0, keepdim=True), targets
+    )
+    assert dice_sum / len(targets) == pytest.approx(1 / 3)
+    assert merged == 1
+    assert _mask_separation_diagnostics(targets.flip(0), targets) == (2.0, 0)
+    assert _mask_separation_diagnostics(targets[:0], targets) == (0.0, 0)
 
 
 def test_current_reference_refines_only_accepted_queries_and_counts_capture_misses(

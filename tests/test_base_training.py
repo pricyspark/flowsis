@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -10,6 +12,7 @@ from flowsis.cli.train.train_base import (
 )
 from flowsis.cli.train.train_detector import collate_examples as collate_detections
 from flowsis.data.augment.rotate import rotation_augment
+from flowsis.data.classes import CallablePipeline, PreparedDataset
 from flowsis.matching import segmentation_objective
 
 
@@ -43,6 +46,30 @@ def test_collate_supports_multiple_instances_and_empty_images() -> None:
     assert batch["target_masks"].shape == (2, 16, 16)
     assert batch["object_image_indices"].tolist() == [0, 0]
     assert batch["annotations"][1]["annotations"] == []
+
+
+def _random_marker(example, *, rng, **kwargs):
+    return {"marker": int(rng.integers(0, 2**31))}
+
+
+@pytest.mark.parametrize("worker_seed", [None, 1234])
+def test_seeded_augmentation_stream_repeats_across_runs_not_epochs(
+    worker_seed: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = None if worker_seed is None else SimpleNamespace(seed=worker_seed)
+    monkeypatch.setattr("flowsis.data.classes.get_worker_info", lambda: worker)
+
+    def draws() -> list[int]:
+        dataset = PreparedDataset(
+            [{} for _ in range(4)],
+            augment=CallablePipeline([_random_marker]),
+            augmentation_seed=42,
+        )
+        return [dataset[index]["marker"] for _ in range(2) for index in range(4)]
+
+    first = draws()
+    assert first == draws()
+    assert first[:4] != first[4:]
 
 
 def test_all_empty_batch_has_canonical_empty_tensors() -> None:
@@ -112,6 +139,46 @@ def test_segmentation_loss_ignores_marked_pixels() -> None:
     )
 
     assert float(result["loss"].detach()) < 1e-6
+
+
+def test_neighbor_repulsion_penalizes_only_exclusive_visible_neighbors() -> None:
+    targets = torch.tensor(
+        [[[1.0, 1.0, 0.0, 0.0]], [[0.0, 1.0, 1.0, 0.0]], [[0.0, 0.0, 0.0, 1.0]]]
+    )
+    logits = torch.zeros_like(targets, requires_grad=True)
+    images = torch.tensor([0, 0, 1])
+    valid = torch.ones_like(targets)
+    valid[1, 0, 0] = 0
+    result = segmentation_objective(
+        logits,
+        targets,
+        images,
+        batch_size=2,
+        valid_pixels=valid,
+        bce_weight=0,
+        dice_weight=0,
+        neighbor_repulsion_weight=1,
+    )
+    result["loss"].backward()
+    expected = torch.zeros_like(logits)
+    expected[0, 0, 2] = 0.125
+    torch.testing.assert_close(logits.grad, expected)
+    torch.testing.assert_close(
+        result["neighbor_repulsion"], torch.log(torch.tensor(2.0)) / 4
+    )
+
+
+def test_neighbor_repulsion_normalizes_large_fp16_masks_in_float32() -> None:
+    targets = torch.zeros(2, 512, 512)
+    targets[0, :, :256] = 1
+    targets[1, :, 256:] = 1
+    logits = torch.zeros_like(targets, dtype=torch.float16)
+    result = segmentation_objective(
+        logits, targets, torch.tensor([0, 0]), batch_size=1, neighbor_repulsion_weight=1
+    )
+    torch.testing.assert_close(
+        result["neighbor_repulsion"], torch.log(torch.tensor(2.0))
+    )
 
 
 def test_warmup_ratio_scales_with_experiment_length() -> None:

@@ -78,6 +78,14 @@ def test_zero_and_45_degree_bounds_are_finite():
         assert not np.logical_and(*(obj["mask"] for obj in result["objects"])).any()
 
 
+def test_rotation_accepts_shared_augmentation_generator():
+    first = rotation_augment(example(), rng=np.random.default_rng(42))
+    second = rotation_augment(example(), rng=np.random.default_rng(42))
+    np.testing.assert_array_equal(first["image"], second["image"])
+    for a, b in zip(first["objects"], second["objects"]):
+        np.testing.assert_array_equal(a["mask"], b["mask"])
+
+
 def test_zero_overlay_does_not_sample_or_mark_real_objects_synthetic():
     class UnusedContext:
         def sample_examples(self, count, **kwargs):

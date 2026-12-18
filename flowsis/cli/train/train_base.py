@@ -66,7 +66,7 @@ from flowsis.utils import (
 )
 
 StageName = Literal["head", "neck", "all"]
-HeadExpansion = Literal["residual", "wide"]
+HeadExpansion = Literal["residual", "wide", "relative", "competitor"]
 
 
 def parse_args() -> argparse.Namespace:
@@ -90,7 +90,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--init-base", type=Path, help="Initialize from a saved base bundle."
     )
-    parser.add_argument("--head-expansion", choices=("residual", "wide"))
+    parser.add_argument(
+        "--head-expansion", choices=("residual", "wide", "relative", "competitor")
+    )
     parser.add_argument("--output-dir", default="outputs/base")
     parser.add_argument("--resume-from")
     add_detector_arguments(
@@ -127,6 +129,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--detector-loss-weight", type=float, default=1.0)
     parser.add_argument("--bce-loss-weight", type=float, default=1.0)
     parser.add_argument("--dice-loss-weight", type=float, default=1.0)
+    parser.add_argument("--neighbor-repulsion-weight", type=float, default=0.0)
     parser.add_argument("--dice-smooth", type=float, default=1.0)
     parser.add_argument("--detection-threshold", type=float, default=0.5)
     parser.add_argument("--mask-threshold", type=float, default=0.5)
@@ -171,6 +174,11 @@ def parse_args() -> argparse.Namespace:
         help="Training draws per epoch; defaults to the number of eligible rows.",
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--seeded-augmentations",
+        action="store_true",
+        help="Seed the per-worker augmentation stream for paired experiments.",
+    )
     parser.add_argument("--device")
     parser.add_argument("--save-every-epochs", type=int, default=1)
     parser.add_argument(
@@ -277,6 +285,9 @@ def build_dataset(
             loader=loader,
             augment=CallablePipeline(augmentations, kwargs),
             seed=args.seed,
+            augmentation_seed=(
+                args.seed if getattr(args, "seeded_augmentations", False) else None
+            ),
         ),
     )
 
@@ -473,13 +484,21 @@ def build_model(
 def expand_mask_head(model: FlowSISBase, expansion: HeadExpansion) -> None:
     """Grow a saved head while preserving its initial mask predictions."""
     config = dict(model.head_config)
-    if config.get("mask_residual_width") or config.get("mask_mlp_extra"):
-        raise ValueError("Initialize expansions from a base without either expansion.")
+    if any(
+        config.get(key)
+        for key in ("mask_residual_width", "mask_mlp_extra", "relative_mask_width")
+    ):
+        raise ValueError("Initialize expansions from a base without an expansion.")
     width = 32
     mask_dim = model.head.mask_dim
     with torch.random.fork_rng(devices=[]):
         if expansion == "residual":
             config["mask_residual_width"] = width
+        elif expansion in ("relative", "competitor"):
+            config["relative_mask_width"] = 8
+            config["relative_mask_context"] = (
+                "own" if expansion == "relative" else "competitor"
+            )
         else:
             residual = MaskResidual(mask_dim, width)
             added_parameters = sum(
@@ -611,6 +630,7 @@ def compute_batch_loss(
             bce_weight=args.bce_loss_weight,
             dice_weight=args.dice_loss_weight,
             dice_smooth=args.dice_smooth,
+            neighbor_repulsion_weight=getattr(args, "neighbor_repulsion_weight", 0.0),
         )
     else:
         zero = output.mask_logits.sum() * 0.0
@@ -618,6 +638,7 @@ def compute_batch_loss(
             "loss": zero,
             "bce": zero.detach(),
             "dice_loss": zero.detach(),
+            "neighbor_repulsion": zero.detach(),
         }
     detection_loss = (
         detector_output.loss
@@ -631,6 +652,7 @@ def compute_batch_loss(
         "mask_loss": mask_result["loss"].detach(),
         "bce": mask_result["bce"],
         "dice_loss": mask_result["dice_loss"],
+        "neighbor_repulsion": mask_result["neighbor_repulsion"],
     }
 
 
@@ -641,7 +663,15 @@ def evaluate(
 ) -> dict[str, float]:
     model.eval()
     totals = {
-        name: 0.0 for name in ("loss", "detector_loss", "mask_loss", "bce", "dice_loss")
+        name: 0.0
+        for name in (
+            "loss",
+            "detector_loss",
+            "mask_loss",
+            "bce",
+            "dice_loss",
+            "neighbor_repulsion",
+        )
     }
     count = 0
     for batch in loader:
@@ -710,6 +740,8 @@ def training_epoch_summary(
 
 def main() -> None:
     args = parse_args()
+    if not 0.0 <= args.neighbor_repulsion_weight < float("inf"):
+        raise ValueError("Neighbor repulsion weight must be finite and non-negative.")
     if (
         min(args.detector_loss_weight, args.bce_loss_weight, args.dice_loss_weight)
         < 0.0
@@ -901,6 +933,7 @@ def main() -> None:
         started = time.perf_counter()
         running_loss = 0.0
         running_loss_square = 0.0
+        running_repulsion = 0.0
         running_grad_norm = 0.0
         maximum_grad_norm = 0.0
         batches = 0
@@ -962,6 +995,7 @@ def main() -> None:
             grad_norm_value = float(grad_norm.detach().item())
             running_loss += loss_value
             running_loss_square += loss_value**2
+            running_repulsion += float(result["neighbor_repulsion"].item())
             running_grad_norm += grad_norm_value
             maximum_grad_norm = max(maximum_grad_norm, grad_norm_value)
         synchronize(device)
@@ -992,6 +1026,7 @@ def main() -> None:
             },
             "grad_scaler_scale": scaler.get_scale() if scaler is not None else None,
             "passes_detector_guardrails": passes_guardrails,
+            "train_neighbor_repulsion": running_repulsion / max(batches, 1),
             **training_epoch_summary(
                 loss_sum=running_loss,
                 loss_square_sum=running_loss_square,

@@ -6,7 +6,12 @@ import torch
 from flowsis.cli.train.train_base import configure_stage, teacher_ratio
 from flowsis.matching import match_object_queries, segmentation_objective
 from flowsis.pretrained import DetectorFeatureOutput
-from flowsis.set_mask import QueryTextFusion, SetMaskHead, postprocess_set_masks
+from flowsis.set_mask import (
+    QueryRelativeMaskResidual,
+    QueryTextFusion,
+    SetMaskHead,
+    postprocess_set_masks,
+)
 
 
 def detector_output(*, batch_size: int = 2, queries: int = 4) -> DetectorFeatureOutput:
@@ -74,6 +79,69 @@ def test_query_local_head_starts_at_baseline_and_learns_from_box_features() -> N
     after = local(detector).mask_logits
     assert not torch.allclose(after[:, 0], after[:, 1])
     torch.testing.assert_close(after[:, 2], original[:, 2], atol=0, rtol=0)
+
+
+def test_relative_residual_uses_box_coordinates_and_handles_invalid_boxes() -> None:
+    residual = QueryRelativeMaskResidual(8, 2)
+    pixels = torch.ones(1, 8, 7, 9)
+    queries = torch.ones(1, 4, 8)
+    boxes = torch.tensor(
+        [
+            [
+                [0.25, 0.5, 0.3, 0.4],
+                [0.75, 0.5, 0.3, 0.4],
+                [0.5, 0.5, 0.0, 0.2],
+                [float("nan"), 0.5, 0.3, 0.4],
+            ]
+        ]
+    )
+    logits = torch.zeros(1, 4, 7, 9)
+    torch.testing.assert_close(residual(logits, pixels, queries, boxes), logits)
+    with torch.no_grad():
+        residual.pixel_projection.weight.fill_(0.1)
+        residual.pixel_projection.bias.zero_()
+        residual.query_projection.bias[0] = 1
+    output = residual(logits, pixels, queries, boxes)
+    assert not torch.allclose(output[:, 0], output[:, 1])
+    torch.testing.assert_close(output[:, 2:], logits[:, 2:])
+    assert torch.isfinite(output).all()
+
+
+def test_competitor_context_excludes_self_and_responds_to_other_queries() -> None:
+    own = QueryRelativeMaskResidual(8, 2, "own")
+    competitor = QueryRelativeMaskResidual(8, 2, "competitor")
+    with torch.no_grad():
+        own.pixel_projection.weight.zero_()
+        own.pixel_projection.bias.fill_(1)
+        own.query_projection.bias[-2] = 1
+    competitor.load_state_dict(own.state_dict())
+    pixels = torch.ones(1, 8, 8, 8)
+    queries = torch.ones(1, 3, 8)
+    boxes = torch.tensor([[[0.5, 0.5, 1., 1.]]]).expand(1, 3, 4).clone()
+    boxes[0, 2, 2] = 0  # Invalid box cannot compete.
+    scores = torch.ones(1, 3)
+    logits = torch.zeros(1, 3, 8, 8)
+    logits[:, 2] = 20
+    original = competitor(logits, pixels, queries, boxes, scores)
+    torch.testing.assert_close(original[:, :2], logits[:, :2])
+    torch.testing.assert_close(original[:, 2], logits[:, 2])
+
+    changed = logits.clone()
+    changed[:, 1] = 4
+    own_before = own(logits, pixels, queries, boxes, scores)
+    own_after = own(changed, pixels, queries, boxes, scores)
+    torch.testing.assert_close(own_before[:, 0], own_after[:, 0])
+    after = competitor(changed, pixels, queries, boxes, scores)
+    assert (after[:, 0] < original[:, 0]).all()
+    assert (after[:, 1] > changed[:, 1]).all()
+
+    scores[:, 1] = 0
+    no_rival = competitor(changed, pixels, queries, boxes, scores)
+    torch.testing.assert_close(no_rival[:, 0], own_after[:, 0])
+    torch.testing.assert_close(
+        competitor(logits[:, :1], pixels, queries[:, :1], boxes[:, :1], scores[:, :1]),
+        own(logits[:, :1], pixels, queries[:, :1], boxes[:, :1], scores[:, :1]),
+    )
 
 
 def test_text_delta_starts_as_query_only_and_none_bypasses_delta() -> None:

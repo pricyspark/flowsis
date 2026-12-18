@@ -134,6 +134,7 @@ def segmentation_objective(
     bce_weight: float = 1.0,
     dice_weight: float = 1.0,
     dice_smooth: float = 1.0,
+    neighbor_repulsion_weight: float = 0.0,
 ) -> dict[str, torch.Tensor]:
     """Average matched mask losses per object and then over non-empty images."""
     if mask_logits.shape != target_masks.shape:
@@ -142,9 +143,16 @@ def segmentation_objective(
         raise ValueError("Object image indices must align with masks.")
     if batch_size <= 0 or dice_smooth <= 0.0:
         raise ValueError("Batch size and Dice smoothing must be positive.")
+    if not 0.0 <= neighbor_repulsion_weight < float("inf"):
+        raise ValueError("Neighbor repulsion weight must be finite and non-negative.")
     if mask_logits.shape[0] == 0:
         zero = mask_logits.sum() * 0.0
-        return {"loss": zero, "bce": zero.detach(), "dice_loss": zero.detach()}
+        return {
+            "loss": zero,
+            "bce": zero.detach(),
+            "dice_loss": zero.detach(),
+            "neighbor_repulsion": zero.detach(),
+        }
     if object_weights is None:
         object_weights = mask_logits.new_ones(mask_logits.shape[0])
     if object_weights.shape != (mask_logits.shape[0],):
@@ -174,8 +182,9 @@ def segmentation_objective(
     def per_image_mean(values: torch.Tensor) -> torch.Tensor:
         totals = values.new_zeros(batch_size)
         weights = values.new_zeros(batch_size)
-        totals.scatter_add_(0, object_image_indices, values * object_weights)
-        weights.scatter_add_(0, object_image_indices, object_weights)
+        resolved_weights = object_weights.to(values.dtype)
+        totals.scatter_add_(0, object_image_indices, values * resolved_weights)
+        weights.scatter_add_(0, object_image_indices, resolved_weights)
         valid = weights > 0
         if not bool(valid.any()):
             return values.sum() * 0.0
@@ -183,10 +192,28 @@ def segmentation_objective(
 
     bce = per_image_mean(bce_values)
     dice_loss = per_image_mean(dice_values)
+    repulsion = bce.new_zeros(())
+    if neighbor_repulsion_weight:
+        foreground = target_masks > 0.5
+        visible = foreground & (valid_pixels > 0)
+        scene_masks = foreground.new_zeros((batch_size, *foreground.shape[1:]))
+        for image in range(batch_size):
+            scene_masks[image] = visible[object_image_indices == image].any(dim=0)
+        # Shared target pixels have ambiguous ownership and are excluded.
+        neighbors = scene_masks[object_image_indices] & ~foreground
+        neighbor_weights = neighbors * valid_pixels.float()
+        neighbor_counts = neighbor_weights.sum(dim=reduce_dims)
+        neighbor_losses = (F.softplus(mask_logits.float()) * neighbor_weights).sum(
+            dim=reduce_dims
+        )
+        repulsion = per_image_mean(neighbor_losses / neighbor_counts.clamp_min(1.0))
     return {
-        "loss": bce_weight * bce + dice_weight * dice_loss,
+        "loss": bce_weight * bce
+        + dice_weight * dice_loss
+        + neighbor_repulsion_weight * repulsion,
         "bce": bce.detach(),
         "dice_loss": dice_loss.detach(),
+        "neighbor_repulsion": repulsion.detach(),
     }
 
 

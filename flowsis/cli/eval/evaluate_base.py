@@ -13,6 +13,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from datasets import Dataset
+from scipy.optimize import linear_sum_assignment
 
 from flowsis.artifacts import atomic_write_text
 from flowsis.base_checkpoint import load_base
@@ -298,6 +299,25 @@ def _instance_diagnostics(
     return stats
 
 
+def _mask_separation_diagnostics(
+    predictions: torch.Tensor, targets: torch.Tensor
+) -> tuple[float, int]:
+    """Return assigned Dice sum and number of masks covering multiple targets."""
+    if not predictions.shape[0] or not targets.shape[0]:
+        return 0.0, 0
+    predicted_pixels = predictions.flatten(1).float()
+    target_pixels = targets.flatten(1).float()
+    intersection = predicted_pixels @ target_pixels.T
+    target_area = target_pixels.sum(dim=1)
+    predicted_area = predicted_pixels.sum(dim=1)
+    dice = 2 * intersection / (predicted_area[:, None] + target_area).clamp_min(1)
+    dice_matrix = dice.cpu().numpy()
+    rows, columns = linear_sum_assignment(dice_matrix, maximize=True)
+    covered = (intersection >= 0.5 * target_area) & (target_area > 0)
+    merged_queries = int((covered.sum(dim=1) >= 2).sum().item())
+    return float(dice_matrix[rows, columns].sum()), merged_queries
+
+
 def _refine_accepted_queries(
     refiner: TemporalRefinementBranch,
     output: SetMaskOutput,
@@ -384,6 +404,8 @@ def evaluate_model_with_curves(
     target_count = prediction_count = true_positive_count = 0
     empty_images = empty_false_positives = image_count = 0
     diagnostics: dict[str, Counter[str]] = defaultdict(Counter)
+    separation_dice: dict[str, float] = defaultdict(float)
+    separation_by_capture: dict[str, list[tuple[float, int, int]]] = defaultdict(list)
     capture_dice: dict[str, list[float]] = defaultdict(list)
     timings: list[float] = []
     model.eval()
@@ -564,10 +586,34 @@ def evaluate_model_with_curves(
                 if target_indices.numel() == 1:
                     diagnostics["single"].update(stats)
                 else:
-                    diagnostics["multi"].update(stats)
-                    diagnostics[f"{overlap_stratum}_multi"].update(stats)
+                    accepted_logits = output.mask_logits[image, accepted[image]]
+                    targets = target_masks[target_indices]
+                    predictions = (
+                        F.interpolate(
+                            accepted_logits[:, None],
+                            size=targets.shape[-2:],
+                            mode="bilinear",
+                            align_corners=False,
+                        )[:, 0].sigmoid()
+                        >= args.mask_threshold
+                        if accepted_logits.shape[0]
+                        else targets[:0]
+                    )
+                    dice_sum, merged = _mask_separation_diagnostics(
+                        predictions, targets
+                    )
+                    stats["merged_queries"] = merged
+                    stats["merged_images"] = int(merged > 0)
+                    cohorts = ["multi", f"{overlap_stratum}_multi"]
                     if target_labels.unique().numel() < target_labels.numel():
-                        diagnostics["same_class_multi"].update(stats)
+                        cohorts.append("same_class_multi")
+                    for cohort in cohorts:
+                        diagnostics[cohort].update(stats)
+                        separation_dice[cohort] += dice_sum
+                    if by_capture:
+                        separation_by_capture[batch["capture_groups"][image]].append(
+                            (dice_sum, targets.shape[0], int(merged > 0))
+                        )
             image_mask_records = _greedy_ap_records(
                 scores[image, ap_queries],
                 labels[image, ap_queries],
@@ -714,6 +760,22 @@ def evaluate_model_with_curves(
                     if stats["localized_mask_pixels"]
                     else None
                 ),
+            }
+            if cohort in separation_dice:
+                summary["instance_diagnostics"][cohort][
+                    "class_independent_matched_dice"
+                ] = (separation_dice[cohort] / stats["targets"])
+        if by_capture:
+            summary["multi_tool_by_capture"] = {
+                group: {
+                    "images": len(rows),
+                    "targets": sum(row[1] for row in rows),
+                    "class_independent_matched_dice": (
+                        sum(row[0] for row in rows) / sum(row[1] for row in rows)
+                    ),
+                    "merged_images": sum(row[2] for row in rows),
+                }
+                for group, rows in separation_by_capture.items()
             }
     if by_capture:
         summary["by_capture"] = {
