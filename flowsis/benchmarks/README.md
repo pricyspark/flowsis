@@ -95,6 +95,62 @@ native exports, and prediction caches outside Git.
 
 ## Configure and train
 
+### YouTube-VIS 2021
+
+Download and extract the train and validation frame archives from the
+[official release](https://youtube-vos.org/dataset/vis/), and get the labeled
+ground-truth JSON for each split. The preparation command reads local files.
+Set the four input paths below to match your extracted release. The validation
+JSON must include per-track `segmentations`. Each frame directory should
+directly contain the paths listed in its JSON's `videos[].file_names`, typically
+under `JPEGImages`.
+
+```bash
+train_json=/path/to/extracted/train/instances.json
+train_frames=/path/to/extracted/train/JPEGImages
+validation_json=/path/to/ground-truth/valid.json
+validation_frames=/path/to/extracted/valid/JPEGImages
+snapshot=/path/to/extracted/youtube-vis-2021-benchmark
+
+python -m flowsis.benchmarks prepare-youtube-vis \
+  --train-json "$train_json" \
+  --train-frames "$train_frames" \
+  --validation-json "$validation_json" \
+  --validation-frames "$validation_frames" \
+  --output "$snapshot" --include-flowsis
+
+bash experiments/train_shared_gpu.sh \
+  "$snapshot" /path/to/yolo26m-seg.pt /path/to/dfine_seg_m_coco.pt 0 100
+```
+
+The launcher starts both training jobs on the specified physical GPU. The
+snapshot also works with individual `train --config` runs. The optional
+`--test-json` and `--test-frames` pair imports a labeled test split for later
+evaluation. Checkpoint selection uses per-frame COCO mask AP on official
+validation. Both trainers receive only train and validation frames.
+
+The snapshot records original category IDs, video IDs, frame order and track
+IDs, along with copies of the original annotation JSONs. By default, it hard-links
+the extracted frames, so the source and both baseline trainers use one set of
+image bytes. Put the snapshot on the same filesystem as the extracted frames.
+In-place edits through either path change the shared data and invalidate the
+snapshot hash. Use `--copy-frames` only when you need independent image storage.
+A null segmentation leaves that instance absent from the frame,
+and frames with zero instances are kept. The frame index is the zero-based
+position in the release's `file_names` list. Preserve this cadence for the later
+video evaluation.
+
+`--include-flowsis` writes a portable dataset to `"$snapshot/flowsis"`.
+It adds Arrow metadata and packed mask bundles, and reads images from the
+same snapshot.
+Use it with the [FlowSIS training commands](../../README.md#train). Generate a
+prompt bank for the YouTube-VIS taxonomy and train the matching detector,
+base head, and temporal refiner. Use dataset-specific paths for the prompt
+suite and embeddings. Clip strides count released frames. The snapshot retains
+source filenames for checking the actual sampling interval.
+
+### Surgical-tool snapshots
+
 After a successful co-location test, train both medium models on the complete
 prepared snapshot using the tested 640-pixel, FP32, batch-one recipes:
 

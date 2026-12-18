@@ -22,6 +22,26 @@ def main() -> None:
         default="session",
         help="Validate existing sample/video or session separation (default); section explicitly allows shared recordings with disjoint sequences/frames. Never reassigns splits.",
     )
+    youtube_vis = commands.add_parser(
+        "prepare-youtube-vis",
+        help="Freeze labeled YouTube-VIS 2021 splits for benchmark training.",
+    )
+    youtube_vis.add_argument("--output", type=Path, required=True)
+    for split in ("train", "validation", "test"):
+        youtube_vis.add_argument(f"--{split}-json", type=Path, required=split != "test")
+        youtube_vis.add_argument(
+            f"--{split}-frames", type=Path, required=split != "test"
+        )
+    youtube_vis.add_argument(
+        "--include-flowsis",
+        action="store_true",
+        help="Write a native FlowSIS training dataset alongside the benchmark snapshot.",
+    )
+    youtube_vis.add_argument(
+        "--copy-frames",
+        action="store_true",
+        help="Copy the image files. The default uses hard links on the same filesystem.",
+    )
     comparison = commands.add_parser(
         "compare", help="Compare completed runs with identical evaluation protocols."
     )
@@ -69,6 +89,38 @@ def main() -> None:
             args.output.resolve(),
             args.dataset_version,
             split_by=args.split_by,
+        )
+        print(f"Prepared {args.output}")
+        return
+    if args.command == "prepare-youtube-vis":
+        if (args.test_json is None) != (args.test_frames is None):
+            youtube_vis.error(
+                "--test-json and --test-frames must be supplied together."
+            )
+        for split in ("train", "validation", "test"):
+            annotation = getattr(args, f"{split}_json")
+            frames = getattr(args, f"{split}_frames")
+            if annotation is None:
+                continue
+            if not annotation.is_file():
+                youtube_vis.error(
+                    f"--{split}-json requires a local ground-truth JSON file. "
+                    f"File not found: {annotation}"
+                )
+            if not frames.is_dir():
+                youtube_vis.error(
+                    f"--{split}-frames requires the extracted frames directory. "
+                    f"Directory not found: {frames}"
+                )
+        from .youtube_vis import prepare_youtube_vis
+
+        prepare_youtube_vis(
+            args.output.resolve(),
+            (args.train_json, args.train_frames),
+            (args.validation_json, args.validation_frames),
+            (args.test_json, args.test_frames) if args.test_json else None,
+            include_flowsis=args.include_flowsis,
+            copy_frames=args.copy_frames,
         )
         print(f"Prepared {args.output}")
         return
