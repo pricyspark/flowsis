@@ -307,6 +307,14 @@ class TemporalClipDataset(Dataset[dict[str, Any]]):
         return len(self.rows)
 
     def __getitem__(self, spec: ClipSpec) -> dict[str, Any]:  # type: ignore[override]
+        return next(self.iter_chunks(spec, spec.length))[1]
+
+    def iter_chunks(
+        self, spec: ClipSpec, chunk_size: int, *, overlap: int = 0
+    ) -> Iterator[tuple[int, dict[str, Any]]]:
+        """Decode bounded windows of a clip with consistent track indexing."""
+        if not 0 <= overlap < chunk_size:
+            raise ValueError("Chunk size must be positive and exceed overlap.")
         indices = spec.frame_indices
         rows = [self.rows[(spec.video_id, index)] for index in indices]
         if len(
@@ -320,7 +328,35 @@ class TemporalClipDataset(Dataset[dict[str, Any]]):
             for index in range(indices[0], indices[-1] + 1)
         ):
             raise ValueError("Clip crosses an interval boundary or missing frame.")
-        if all(row.get("image_path") for row in rows):
+        track_ids = tuple(
+            sorted(
+                {str(obj["track_id"]) for row in rows for obj in row.get("objects", [])}
+            )
+        )
+        use_images = all(row.get("image_path") for row in rows)
+        source_shape = None
+        for offset in range(0, spec.length, chunk_size - overlap):
+            end = min(offset + chunk_size, spec.length)
+            chunk = ClipSpec(spec.video_id, indices[offset], end - offset, spec.stride)
+            sample, shape = self._decode_chunk(
+                chunk, rows[offset:end], track_ids, use_images
+            )
+            if source_shape is not None and shape != source_shape:
+                raise ValueError("All frames in a clip must have the same dimensions.")
+            source_shape = shape
+            yield offset, sample
+            if end == spec.length:
+                break
+
+    def _decode_chunk(
+        self,
+        spec: ClipSpec,
+        rows: Sequence[Mapping[str, Any]],
+        track_ids: tuple[str, ...],
+        use_images: bool,
+    ) -> tuple[dict[str, Any], tuple[int, int]]:
+        indices = spec.frame_indices
+        if use_images:
             raw_frames = []
             for row in rows:
                 with Image.open(str(row["image_path"])) as image:
@@ -346,11 +382,6 @@ class TemporalClipDataset(Dataset[dict[str, Any]]):
             )[0]
             frames.append(tensor.flip(-1) if flip else tensor)
 
-        track_ids = tuple(
-            sorted(
-                {str(obj["track_id"]) for row in rows for obj in row.get("objects", [])}
-            )
-        )
         track_index = {track_id: index for index, track_id in enumerate(track_ids)}
         track_count = len(track_ids)
         mask_size = side if self.native_masks else self.image_size
@@ -440,7 +471,7 @@ class TemporalClipDataset(Dataset[dict[str, Any]]):
                 dtype=torch.float64,
             ),
             "frame_delta": torch.full((spec.length,), spec.stride, dtype=torch.long),
-        }
+        }, (height, width)
 
 
 def collate_temporal_clips(batch: Sequence[Mapping[str, Any]]) -> dict[str, Any]:

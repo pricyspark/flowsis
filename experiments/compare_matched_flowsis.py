@@ -70,37 +70,37 @@ def score(root: Path, backend: str, checkpoint: Path, preflight: bool) -> None:
     )
     rows = []
     for spec in evaluation_clips(clips, 0, 6, all_frames=True):
-        sample = clips[spec]
-        for position, rgb in enumerate(sample["frames"]):
-            pixels = (rgb.permute(1, 2, 0).numpy() * 255).round().astype(np.uint8)
-            prediction = adapter.predict([Image.fromarray(pixels)])[0]
-            valid = sample["mask_valid"][position] & sample["visible"][position]
-            targets = torch.nonzero(valid, as_tuple=False).flatten()
-            if targets.numel() != 1:
-                continue
-            target_index = int(targets[0])
-            target = sample["masks"][position, target_index]
-            ignore = sample["ignore"][position]
-            if not (target.bool() & ~ignore.bool()).any():
-                continue
-            logits = None
-            if len(prediction.scores):
-                chosen = int(prediction.scores.argmax())
-                if int(prediction.labels[chosen]) == int(
-                    sample["labels"][position, target_index]
-                ):
-                    logits = (
-                        torch.from_numpy(prediction.masks[chosen]).float() * 40 - 20
-                    )
-            dice, iou = mask_metrics(logits, target, ignore, 0.5)
-            rows.append(
-                {
-                    "video_id": spec.video_id,
-                    "frame_index": spec.frame_indices[position],
-                    "dice": dice,
-                    "iou": iou,
-                }
-            )
+        for offset, sample in clips.iter_chunks(spec, 16):
+            for position, rgb in enumerate(sample["frames"]):
+                pixels = (rgb.permute(1, 2, 0).numpy() * 255).round().astype(np.uint8)
+                prediction = adapter.predict([Image.fromarray(pixels)])[0]
+                valid = sample["mask_valid"][position] & sample["visible"][position]
+                targets = torch.nonzero(valid, as_tuple=False).flatten()
+                if targets.numel() != 1:
+                    continue
+                target_index = int(targets[0])
+                target = sample["masks"][position, target_index]
+                ignore = sample["ignore"][position]
+                if not (target.bool() & ~ignore.bool()).any():
+                    continue
+                logits = None
+                if len(prediction.scores):
+                    chosen = int(prediction.scores.argmax())
+                    if int(prediction.labels[chosen]) == int(
+                        sample["labels"][position, target_index]
+                    ):
+                        logits = (
+                            torch.from_numpy(prediction.masks[chosen]).float() * 40 - 20
+                        )
+                dice, iou = mask_metrics(logits, target, ignore, 0.5)
+                rows.append(
+                    {
+                        "video_id": spec.video_id,
+                        "frame_index": spec.frame_indices[offset + position],
+                        "dice": dice,
+                        "iou": iou,
+                    }
+                )
         print(f"{backend} paired video frames: {len(rows)}", flush=True)
     with (output / "video.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(

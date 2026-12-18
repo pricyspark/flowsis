@@ -9,6 +9,7 @@ import statistics
 import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict, cast
 
@@ -59,6 +60,16 @@ class ClipSample(TypedDict):
     visible: torch.Tensor
     ignore: torch.Tensor
     track_ids: tuple[str, ...]
+
+
+@dataclass
+class OracleHistory:
+    frame: torch.Tensor | None = None
+    logits: torch.Tensor | None = None
+    hidden: torch.Tensor | None = None
+    classes: torch.Tensor | None = None
+    features: torch.Tensor | None = None
+    age: torch.Tensor | None = None
 
 
 class GroupSummary(TypedDict):
@@ -183,26 +194,35 @@ def oracle_clip(
     *,
     overlap_iou_threshold: float = 0.0,
     observed_only: bool = False,
+    position_offset: int = 0,
+    history: OracleHistory | None = None,
 ) -> list[FrameMetric]:
     """GT query/track matching isolates refinement from runtime association."""
     batch = collate_temporal_clips([sample])
     strata = clip_overlap_strata(sample, overlap_iou_threshold)
-    frames = batch["frames"].to(base.device)
     track_count = batch["labels"].shape[-1]
     if track_count == 0:
         return []
-    previous_logits = previous_hidden = previous_classes = previous_features = None
-    observation_age = frames.new_zeros(track_count)
+    history = history if history is not None else OracleHistory()
+    previous_frame = history.frame
+    previous_logits, previous_hidden = history.logits, history.hidden
+    previous_classes, previous_features = history.classes, history.features
+    observation_age = (
+        history.age
+        if history.age is not None
+        else torch.zeros(track_count, device=base.device)
+    )
     rows = []
-    for position in range(spec.length):
-        output = _base_sequence(
-            base, frames[:, position : position + 1], train_head=False
-        )
+    for local_position in range(len(sample["frames"])):
+        position = position_offset + local_position
+        frame = batch["frames"][:, local_position].to(base.device)
+        timestamp = slice(local_position, local_position + 1)
+        output = _base_sequence(base, frame[:, None], train_head=False)
         logits, scores, classes, observed = select_training_observations(
             output,
-            batch["labels"][:, position : position + 1].to(base.device),
-            batch["boxes"][:, position : position + 1].to(base.device),
-            batch["base_valid"][:, position : position + 1].to(base.device),
+            batch["labels"][:, timestamp].to(base.device),
+            batch["boxes"][:, timestamp].to(base.device),
+            batch["base_valid"][:, timestamp].to(base.device),
             **({"runtime_scores": True} if temporal.runtime_observation_scores else {}),
         )
         logits, scores = logits[0, 0], scores[0, 0]
@@ -218,7 +238,7 @@ def oracle_clip(
             previous_classes = classes
         elif temporal.current_frame_only:
             refined, _ = temporal.refine_current(
-                frames[:, position].expand(track_count, -1, -1, -1),
+                frame.expand(track_count, -1, -1, -1),
                 logits,
                 current_features=features,
                 observation_valid=observed,
@@ -227,12 +247,13 @@ def oracle_clip(
         else:
             assert previous_classes is not None and previous_logits is not None
             assert previous_hidden is not None and previous_features is not None
+            assert previous_frame is not None
             agreement = 1 - 0.5 * (classes - previous_classes).abs().sum(-1)
-            backward = flow(frames[:, position], frames[:, position - 1])
+            backward = flow(frame, previous_frame)
             observation_age = observation_age + spec.stride
             result = temporal(
-                frames[:, position].expand(track_count, -1, -1, -1),
-                frames[:, position - 1].expand(track_count, -1, -1, -1),
+                frame.expand(track_count, -1, -1, -1),
+                previous_frame.expand(track_count, -1, -1, -1),
                 logits,
                 previous_logits,
                 resize_flow(backward, logits.shape[-2:]).expand(
@@ -251,10 +272,10 @@ def oracle_clip(
             previous_classes = torch.where(observed[:, None], classes, previous_classes)
         observation_age = torch.where(observed, 0.0, observation_age)
         for track in range(track_count):
-            target = batch["masks"][0, position, track].to(base.device)
-            ignore = batch["ignore"][0, position].to(base.device)
+            target = batch["masks"][0, local_position, track].to(base.device)
+            ignore = batch["ignore"][0, local_position].to(base.device)
             if (
-                not batch["mask_valid"][0, position, track]
+                not batch["mask_valid"][0, local_position, track]
                 or not (target.bool() & ~ignore.bool()).any()
                 or (observed_only and (position == 0 or not observed[track]))
             ):
@@ -272,10 +293,20 @@ def oracle_clip(
                         base.mask_threshold,
                     ),
                     mask_metrics(refined[track], target, ignore, base.mask_threshold),
-                    overlap_stratum=strata[position],
+                    overlap_stratum=strata[local_position],
                 )
             )
-        previous_logits, previous_features = refined, features
+        previous_frame, previous_logits, previous_features = frame, refined, features
+    history.frame, history.logits, history.hidden = (
+        previous_frame,
+        previous_logits,
+        previous_hidden,
+    )
+    history.classes, history.features, history.age = (
+        previous_classes,
+        previous_features,
+        observation_age,
+    )
     return rows
 
 
@@ -291,12 +322,15 @@ def runtime_clip(
     overlap_iou_threshold: float = 0.0,
     candidate_audit: CandidateAudit | None = None,
     timings: dict[str, list[float]] | None = None,
+    position_offset: int = 0,
 ) -> list[FrameMetric]:
     """Compare stateless top-score base selection with actual temporal selection."""
-    model.reset()
+    if position_offset == 0:
+        model.reset()
     strata = clip_overlap_strata(sample, overlap_iou_threshold)
     rows = []
-    for position, rgb in enumerate(sample["frames"]):
+    for local_position, rgb in enumerate(sample["frames"]):
+        position = position_offset + local_position
         bgr = (rgb.permute(1, 2, 0).numpy()[..., ::-1] * 255).round().astype(np.uint8)
         bgr = np.ascontiguousarray(bgr)
         if timings is not None:
@@ -316,26 +350,29 @@ def runtime_clip(
         if timings is not None:
             synchronize(model.device)
             timings["tracked"].append(1000 * (time.perf_counter() - started))
-        valid = sample["mask_valid"][position] & sample["visible"][position]
+        valid = sample["mask_valid"][local_position] & sample["visible"][local_position]
         targets = torch.nonzero(valid, as_tuple=False).flatten()
-        annotated_empty = bool(background_valid and background_valid[position])
+        annotated_empty = bool(background_valid and background_valid[local_position])
         if candidate_audit is not None:
             occluded = (
-                (~sample["visible"][position] & (sample["labels"][position] >= 0))
+                (
+                    ~sample["visible"][local_position]
+                    & (sample["labels"][local_position] >= 0)
+                )
                 .nonzero()
                 .flatten()
             )
             candidate_audit.add_frame(
                 prediction,
                 refined,
-                sample["masks"][position, targets],
-                sample["labels"][position, targets],
+                sample["masks"][local_position, targets],
+                sample["labels"][local_position, targets],
                 tuple(sample["track_ids"][int(track)] for track in targets),
-                sample["ignore"][position],
+                sample["ignore"][local_position],
                 video=spec.video_id,
                 clip_start=spec.start,
                 frame=spec.frame_indices[position],
-                overlap=strata[position],
+                overlap=strata[local_position],
                 annotated_empty=annotated_empty,
                 mask_threshold=model.base.mask_threshold,
                 occluded_ids=tuple(
@@ -362,11 +399,11 @@ def runtime_clip(
                     "clip_start": spec.start,
                     "frame_index": spec.frame_indices[position],
                     "position": position,
-                    "overlap_stratum": strata[position],
+                    "overlap_stratum": strata[local_position],
                     "visible_targets": targets.numel(),
                     "annotated_empty": annotated_empty,
                     "target_label": (
-                        int(sample["labels"][position, int(targets[0])])
+                        int(sample["labels"][local_position, int(targets[0])])
                         if targets.numel() == 1
                         else None
                     ),
@@ -399,7 +436,7 @@ def runtime_clip(
                         else None
                     ),
                     "image_path": (
-                        image_paths[position] if image_paths is not None else ""
+                        image_paths[local_position] if image_paths is not None else ""
                     ),
                     "base_query": (
                         int(query_indices[chosen])
@@ -426,11 +463,11 @@ def runtime_clip(
         if targets.numel() != 1:
             continue  # A unique visible target is required for this policy comparison.
         track = int(targets[0])
-        target = sample["masks"][position, track].to(model.device)
-        ignore = sample["ignore"][position].to(model.device)
+        target = sample["masks"][local_position, track].to(model.device)
+        ignore = sample["ignore"][local_position].to(model.device)
         if not (target.bool() & ~ignore.bool()).any():
             continue
-        label = int(sample["labels"][position, track])
+        label = int(sample["labels"][local_position, track])
         base_logits = None
         if prediction.scores.numel():
             chosen = int(prediction.scores.argmax())
@@ -453,7 +490,7 @@ def runtime_clip(
                 mask_metrics(
                     temporal_logits, target, ignore, model.base.mask_threshold
                 ),
-                overlap_stratum=strata[position],
+                overlap_stratum=strata[local_position],
             )
         )
     return rows
@@ -466,28 +503,33 @@ def stateless_clip(
     spec: ClipSpec,
     *,
     overlap_iou_threshold: float = 0.0,
+    position_offset: int = 0,
 ) -> list[FrameMetric]:
     rows = []
     strata = clip_overlap_strata(sample, overlap_iou_threshold)
-    for position, rgb in enumerate(sample["frames"]):
+    for local_position, rgb in enumerate(sample["frames"]):
+        position = position_offset + local_position
         bgr = np.ascontiguousarray(
             (rgb.permute(1, 2, 0).numpy()[..., ::-1] * 255).round().astype(np.uint8)
         )
         prediction = base.infer_frame(bgr).instances
         targets = torch.nonzero(
-            sample["mask_valid"][position] & sample["visible"][position], as_tuple=False
+            sample["mask_valid"][local_position] & sample["visible"][local_position],
+            as_tuple=False,
         ).flatten()
         if targets.numel() != 1:
             continue
         track = int(targets[0])
-        target = sample["masks"][position, track].to(base.device)
-        ignore = sample["ignore"][position].to(base.device)
+        target = sample["masks"][local_position, track].to(base.device)
+        ignore = sample["ignore"][local_position].to(base.device)
         if not (target.bool() & ~ignore.bool()).any():
             continue
         logits = None
         if prediction.scores.numel():
             query = int(prediction.scores.argmax())
-            if int(prediction.labels[query]) == int(sample["labels"][position, track]):
+            if int(prediction.labels[query]) == int(
+                sample["labels"][local_position, track]
+            ):
                 logits = prediction.mask_logits[query]
         metrics = mask_metrics(logits, target, ignore, base.mask_threshold)
         rows.append(
@@ -498,7 +540,7 @@ def stateless_clip(
                 sample["track_ids"][track],
                 metrics,
                 metrics,
-                overlap_stratum=strata[position],
+                overlap_stratum=strata[local_position],
             )
         )
     return rows
@@ -580,6 +622,12 @@ def main() -> None:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--image-size", type=int, default=640)
     parser.add_argument("--clip-length", type=int, default=16)
+    parser.add_argument(
+        "--decode-chunk-size",
+        type=int,
+        default=16,
+        help="Maximum frames decoded together during sequential evaluation; does not change state reset boundaries.",
+    )
     parser.add_argument("--clips-per-video", type=int, default=6)
     parser.add_argument(
         "--mode", choices=("both", "oracle", "runtime", "base"), default="both"
@@ -689,6 +737,8 @@ def main() -> None:
         args.clip_length < 2 and not (args.all_frames and args.clip_length == 0)
     ) or args.clips_per_video < 1:
         parser.error("Clip length must be >=2 and clips per video positive.")
+    if args.decode_chunk_size < 1:
+        parser.error("Decode chunk size must be positive.")
     base = load_base(
         args.base_model, device=args.device, use_amp=False, detector_amp=False
     )
@@ -779,14 +829,23 @@ def main() -> None:
                     "Use a current-frame checkpoint with matching features and score inputs."
                 )
         probe_rows = []
+        window_length = (
+            args.probe_warmup
+            + (args.probe_window_gap or args.probe_gap)
+            + args.probe_recovery
+        )
+        probe_chunk_size = max(args.decode_chunk_size, 2 * window_length - 1)
         for spec in specs:
-            sample = cast(ClipSample, dataset[spec])
-            probe_rows.extend(
-                probe_clip(
+            # Overlap by a complete window minus one frame so the first eligible
+            # probe is the same even when it spans a decode boundary.
+            for offset, chunk in dataset.iter_chunks(
+                spec, probe_chunk_size, overlap=window_length - 1
+            ):
+                result = probe_clip(
                     base,
                     flow,
                     temporal,
-                    sample,
+                    cast(ClipSample, chunk),
                     spec,
                     corruption=args.state_reset_probe,
                     warmup=args.probe_warmup,
@@ -794,8 +853,11 @@ def main() -> None:
                     recovery=args.probe_recovery,
                     window_gap=args.probe_window_gap,
                     current=current,
+                    position_offset=offset,
                 )
-            )
+                if result:
+                    probe_rows.extend(result)
+                    break
         write_probe(
             args.output_dir,
             probe_rows,
@@ -821,51 +883,69 @@ def main() -> None:
     )
     input_overlap_counts = dict.fromkeys(OVERLAP_STRATA, 0)
     for spec in specs:
-        sample = cast(ClipSample, dataset[spec])
-        for stratum in clip_overlap_strata(sample, args.overlap_iou_threshold):
-            input_overlap_counts[stratum] += 1
-        if args.mode in ("both", "oracle"):
-            assert flow is not None and temporal is not None
-            rows.extend(
-                oracle_clip(
-                    base,
-                    flow,
-                    temporal,
-                    sample,
-                    spec,
-                    overlap_iou_threshold=args.overlap_iou_threshold,
-                    observed_only=args.oracle_observed_only,
+        history = OracleHistory()
+        oracle_rows: list[FrameMetric] = []
+        other_rows: list[FrameMetric] = []
+        for offset, chunk in dataset.iter_chunks(spec, args.decode_chunk_size):
+            sample = cast(ClipSample, chunk)
+            for stratum in clip_overlap_strata(sample, args.overlap_iou_threshold):
+                input_overlap_counts[stratum] += 1
+            if args.mode in ("both", "oracle"):
+                assert flow is not None and temporal is not None
+                oracle_rows.extend(
+                    oracle_clip(
+                        base,
+                        flow,
+                        temporal,
+                        sample,
+                        spec,
+                        overlap_iou_threshold=args.overlap_iou_threshold,
+                        observed_only=args.oracle_observed_only,
+                        position_offset=offset,
+                        history=history,
+                    )
                 )
-            )
-        if args.mode in ("both", "runtime"):
-            assert runtime is not None
-            empty = [
-                not dataset.rows[(spec.video_id, index)].get("objects")
-                and dataset.rows[(spec.video_id, index)].get("base_eligible", False)
-                for index in spec.frame_indices
-            ]
-            rows.extend(
-                runtime_clip(
-                    runtime,
-                    sample,
-                    spec,
-                    diagnostics=diagnostics,
-                    background_valid=empty,
-                    image_paths=[
-                        str(dataset.rows[(spec.video_id, index)].get("image_path", ""))
-                        for index in spec.frame_indices
-                    ],
-                    overlap_iou_threshold=args.overlap_iou_threshold,
-                    candidate_audit=candidate_audit,
-                    timings=timings,
+            if args.mode in ("both", "runtime"):
+                assert runtime is not None
+                indices = spec.frame_indices[offset : offset + len(sample["frames"])]
+                empty = [
+                    not dataset.rows[(spec.video_id, index)].get("objects")
+                    and dataset.rows[(spec.video_id, index)].get("base_eligible", False)
+                    for index in indices
+                ]
+                other_rows.extend(
+                    runtime_clip(
+                        runtime,
+                        sample,
+                        spec,
+                        diagnostics=diagnostics,
+                        background_valid=empty,
+                        image_paths=[
+                            str(
+                                dataset.rows[(spec.video_id, index)].get(
+                                    "image_path", ""
+                                )
+                            )
+                            for index in indices
+                        ],
+                        overlap_iou_threshold=args.overlap_iou_threshold,
+                        candidate_audit=candidate_audit,
+                        timings=timings,
+                        position_offset=offset,
+                    )
                 )
-            )
-        if args.mode == "base":
-            rows.extend(
-                stateless_clip(
-                    base, sample, spec, overlap_iou_threshold=args.overlap_iou_threshold
+            if args.mode == "base":
+                other_rows.extend(
+                    stateless_clip(
+                        base,
+                        sample,
+                        spec,
+                        overlap_iou_threshold=args.overlap_iou_threshold,
+                        position_offset=offset,
+                    )
                 )
-            )
+        rows.extend(oracle_rows)
+        rows.extend(other_rows)
         print(
             f"Evaluated {spec.video_id} start={spec.start} length={spec.length}",
             flush=True,

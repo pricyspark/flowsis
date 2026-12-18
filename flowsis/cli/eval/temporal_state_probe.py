@@ -108,6 +108,7 @@ def probe_clip(
     recovery: int,
     window_gap: int | None = None,
     current: TemporalRefinementBranch | None = None,
+    position_offset: int = 0,
 ) -> list[ProbeRow]:
     from flowsis.cli.eval.evaluate_temporal import mask_metrics
 
@@ -248,7 +249,7 @@ def probe_clip(
             {
                 "video_id": spec.video_id,
                 "clip_start": spec.start,
-                "frame_index": spec.frame_indices[position],
+                "frame_index": spec.frame_indices[position_offset + position],
                 "track_id": sample["track_ids"][track],
                 "phase": "corruption" if in_gap else "recovery",
                 "offset": position - (start if in_gap else recovery_start),

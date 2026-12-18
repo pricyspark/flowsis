@@ -46,6 +46,13 @@ def overlap_sample():
     return sample
 
 
+def slice_sample(sample, start, end):
+    return {
+        key: value[start:end] if isinstance(value, torch.Tensor) else value
+        for key, value in sample.items()
+    }
+
+
 def test_evaluation_chunks_never_cross_intervals_or_repeat_frames():
     dataset = SimpleNamespace(
         frame_indices={"v": list(range(20))},
@@ -74,14 +81,17 @@ def test_oracle_identity_branch_has_zero_paired_delta_at_every_position(
 ):
     sample = sample_factory()
     tracks = len(sample["track_ids"])
-    batch = {
-        key: value[None]
-        for key, value in sample.items()
-        if isinstance(value, torch.Tensor)
-    }
-    batch["boxes"] = torch.zeros(1, 3, 1, 4)
-    batch["base_valid"] = batch["mask_valid"]
-    monkeypatch.setattr(evaluation, "collate_temporal_clips", lambda _: batch)
+
+    def collate(samples):
+        batch = {
+            key: value[None]
+            for key, value in samples[0].items()
+            if isinstance(value, torch.Tensor)
+        }
+        batch["base_valid"] = batch["mask_valid"]
+        return batch
+
+    monkeypatch.setattr(evaluation, "collate_temporal_clips", collate)
     logits = torch.where(sample["masks"][0].bool(), 5.0, -5.0)
     output = SimpleNamespace(pixel_features=torch.zeros(1, 1, 2, 8, 8))
     monkeypatch.setattr(evaluation, "_base_sequence", lambda *a, **kw: output)
@@ -106,6 +116,40 @@ def test_oracle_identity_branch_has_zero_paired_delta_at_every_position(
     assert all(row["delta_dice"] == 0 for row in rows)
     expected = evaluation.clip_overlap_strata(sample, 0.0)
     assert all(row["overlap_stratum"] == expected[row["position"]] for row in rows)
+
+    # Nonzero recurrent correction and distinct RGB frames exercise flow and
+    # persistent state across a decode boundary, including observed-only scoring.
+    sample["frames"][:] = torch.arange(3)[:, None, None, None] / 3
+    with torch.no_grad():
+        branch.propagation_strength.fill_(0.5)
+        branch.residual_strength.fill_(0.5)
+    flow_pairs = []
+
+    def flow(current, previous):
+        flow_pairs.append((float(current.mean()), float(previous.mean())))
+        return torch.zeros(current.shape[0], 2, *current.shape[-2:])
+
+    spec = ClipSpec("v", 0, 3, 1)
+    full = evaluation.oracle_clip(base, flow, branch, sample, spec, observed_only=True)
+    expected_pairs = list(flow_pairs)
+    flow_pairs.clear()
+    history = evaluation.OracleHistory()
+    chunked = []
+    for offset, end in ((0, 1), (1, 3)):
+        chunked.extend(
+            evaluation.oracle_clip(
+                base,
+                flow,
+                branch,
+                slice_sample(sample, offset, end),
+                spec,
+                observed_only=True,
+                position_offset=offset,
+                history=history,
+            )
+        )
+    assert chunked == full
+    assert flow_pairs == expected_pairs
 
 
 def test_runtime_warmup_miss_and_reset_are_reported_separately():
@@ -134,8 +178,14 @@ def test_runtime_warmup_miss_and_reset_are_reported_separately():
 
     model = Runtime()
     for start in (0, 10):
-        rows = evaluation.runtime_clip(model, sample, ClipSpec("v", start, 3, 1))
+        spec = ClipSpec("v", start, 3, 1)
+        rows = evaluation.runtime_clip(model, sample, spec)
         assert [row["delta_dice"] for row in rows] == [-1, 0, 0]
+        chunked = evaluation.runtime_clip(model, slice_sample(sample, 0, 1), spec)
+        chunked += evaluation.runtime_clip(
+            model, slice_sample(sample, 1, 3), spec, position_offset=1
+        )
+        assert chunked == rows
     sample["labels"].fill_(1)
     rows = evaluation.runtime_clip(model, sample, ClipSpec("v", 0, 3, 1))
     assert all(row["base_dice"] == row["temporal_dice"] == 0 for row in rows)
@@ -166,8 +216,9 @@ def test_cli_writes_position_plot_csv_and_summary(tmp_path, monkeypatch):
         frame_indices = {"v": [0, 1, 2]}
         sequence_ids = {"v": {0: "a", 1: "a", 2: "a"}}
 
-        def __getitem__(self, spec):
-            return sample
+        def iter_chunks(self, spec, chunk_size):
+            for offset in range(0, spec.length, chunk_size):
+                yield offset, slice_sample(sample, offset, offset + chunk_size)
 
     monkeypatch.setattr(
         evaluation, "load_base", lambda *a, **kw: SimpleNamespace(label_names=("tool",))
@@ -190,15 +241,15 @@ def test_cli_writes_position_plot_csv_and_summary(tmp_path, monkeypatch):
             evaluation.frame_record(
                 "oracle_matched",
                 spec,
-                i,
+                kw["position_offset"] + i,
                 "t",
                 (0.5, 0.4),
-                (0.5 + 0.05 * i, 0.4),
+                (0.5 + 0.05 * (kw["position_offset"] + i), 0.4),
                 overlap_stratum=evaluation.clip_overlap_strata(
                     sample, kw["overlap_iou_threshold"]
                 )[i],
             )
-            for i in range(3)
+            for i in range(len(sample["frames"]))
         ],
     )
     monkeypatch.setattr(
@@ -217,6 +268,8 @@ def test_cli_writes_position_plot_csv_and_summary(tmp_path, monkeypatch):
             "cpu",
             "--mode",
             "oracle",
+            "--decode-chunk-size",
+            "2",
         ],
     )
     evaluation.main()
@@ -331,6 +384,28 @@ def test_runtime_diagnostics_expose_excluded_overlapping_frames():
     assert len(rows) == 1
     assert rows[0]["position"] == 2
     assert rows[0]["overlap_stratum"] == "nonoverlapping"
+    chunk_diagnostics = []
+    spec = ClipSpec("v", 0, 3, 1)
+    chunk_rows = []
+    for offset, end in ((0, 2), (2, 3)):
+        chunk_rows.extend(
+            evaluation.runtime_clip(
+                model,
+                slice_sample(sample, offset, end),
+                spec,
+                diagnostics=chunk_diagnostics,
+                position_offset=offset,
+            )
+        )
+    assert chunk_rows == rows
+    assert chunk_diagnostics == diagnostics
+    model.base.device = model.device
+    full_base = evaluation.stateless_clip(model.base, sample, spec)
+    chunk_base = evaluation.stateless_clip(model.base, slice_sample(sample, 0, 2), spec)
+    chunk_base += evaluation.stateless_clip(
+        model.base, slice_sample(sample, 2, 3), spec, position_offset=2
+    )
+    assert chunk_base == full_base
     # With a box-only companion there is one scorable target in the overlap frame.
     sample["mask_valid"][0, 1] = False
     rows = evaluation.runtime_clip(model, sample, ClipSpec("v", 0, 3, 1))

@@ -2,15 +2,29 @@
 # Paired history ablation with a frozen base and shared runtime selection.
 set -euo pipefail
 
+eval_only=0
+if [[ ${1:-} == --eval-only ]]; then
+    eval_only=1
+    shift
+fi
 if [[ $# -ne 3 ]]; then
-    echo "Usage: bash experiments/run_current_frame_refiner.sh DATASET BASE_CHECKPOINT NEW_OUTPUT_DIR" >&2
+    echo "Usage: bash experiments/run_current_frame_refiner.sh [--eval-only] DATASET BASE_CHECKPOINT OUTPUT_DIR" >&2
     exit 2
 fi
 dataset=$1
 base=$2
 out=$3
-mkdir -p -- "$(dirname -- "$out")"
-mkdir -- "$out"
+if [[ $eval_only == 1 ]]; then
+    for arm in current recurrent; do
+        if [[ ! -f "$out/$arm/temporal-best.pt" ]]; then
+            echo "Missing trained checkpoint: $out/$arm/temporal-best.pt" >&2
+            exit 2
+        fi
+    done
+else
+    mkdir -p -- "$(dirname -- "$out")"
+    mkdir -- "$out"
+fi
 
 python_bin=${PYTHON:-python}
 common=(--base-model "$base" --device "${DEVICE:-cuda:0}" --image-size "${IMAGE_SIZE:-640}"
@@ -33,17 +47,19 @@ fi
 run() {
     local log=$1
     shift
-    printf '%q ' "$@" | tee "$log"
+    printf '%q ' "$@" | tee -a "$log"
     printf '\n' | tee -a "$log"
     "$@" 2>&1 | tee -a "$log"
 }
 
-for arm in current recurrent; do
-    flags=()
-    if [[ $arm == current ]]; then flags+=(--current-frame-only); fi
-    run "$out/train-$arm.log" "$python_bin" -u -m flowsis.cli.train.train_temporal \
-        "${common[@]}" "${train[@]}" "${flags[@]}" --output-dir "$out/$arm"
-done
+if [[ $eval_only == 0 ]]; then
+    for arm in current recurrent; do
+        flags=()
+        if [[ $arm == current ]]; then flags+=(--current-frame-only); fi
+        run "$out/train-$arm.log" "$python_bin" -u -m flowsis.cli.train.train_temporal \
+            "${common[@]}" "${train[@]}" "${flags[@]}" --output-dir "$out/$arm"
+    done
+fi
 
 for arm in identity current recurrent; do
     mode=both

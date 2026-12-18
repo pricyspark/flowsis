@@ -105,6 +105,22 @@ def test_probe_shares_observations_and_isolates_hidden_reset(monkeypatch, tmp_pa
     assert drop["current_clean"] == 1.0
     assert drop["current_corrupted"] == pytest.approx(1 / 65)
     assert first_recovery["current_clean"] == first_recovery["current_corrupted"] == 1.0
+    chunk_rows = probe.probe_clip(
+        base,
+        lambda frame, _: frame.new_zeros(1, 2, 8, 8),
+        Model(),
+        {"track_ids": ("tool",)},
+        ClipSpec("video", 0, length + 10, 1),
+        corruption="drop",
+        warmup=2,
+        gap=1,
+        recovery=3,
+        current=current,
+        position_offset=10,
+    )
+    assert chunk_rows == [
+        {**row, "frame_index": row["frame_index"] + 10} for row in rows
+    ]
     probe.write_probe(tmp_path, rows, config={}, clips=1)
     report = json.loads((tmp_path / "probe_summary.json").read_text())
     assert report["events"] == 1

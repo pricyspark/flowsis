@@ -80,6 +80,17 @@ def test_clip_dataset_retains_track_identity_through_occlusion(tmp_path: Path) -
     batch = collate_temporal_clips([item, item])
     assert batch["masks"].shape == (2, 3, 1, 8, 8)
 
+    chunks = list(dataset.iter_chunks(ClipSpec("v", 0, 3, 1), 2))
+    assert [offset for offset, _ in chunks] == [0, 2]
+    assert all(chunk["track_ids"] == item["track_ids"] for _, chunk in chunks)
+    for key, value in item.items():
+        if isinstance(value, torch.Tensor):
+            torch.testing.assert_close(
+                torch.cat([chunk[key] for _, chunk in chunks]), value
+            )
+    overlap = list(dataset.iter_chunks(ClipSpec("v", 0, 3, 1), 2, overlap=1))
+    assert [chunk["frame_indices"].tolist() for _, chunk in overlap] == [[0, 1], [1, 2]]
+
     native = TemporalClipDataset(
         rows, image_size=4, training=False, frame_loader=frames, native_masks=True
     )[ClipSpec("v", 0, 3, 1)]
