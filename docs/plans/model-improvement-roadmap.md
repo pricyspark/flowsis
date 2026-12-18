@@ -7,6 +7,39 @@ Keep [data collection](data-collection-priorities.md) and
 [physical-tool and capture holdouts](tool-and-sample-evaluation.md) as companion
 plans. The coverage figures below describe the audited exports.
 
+## Public video benchmark
+
+The first benchmark is YouTube-VIS 2021. The question is whether FlowSIS
+improves masks and holds identities across nearby frames at a practical live
+latency. Add OVIS later to test overlapping and partially occluded instances.
+
+- **Implemented.** [YouTube-VIS preparation and training instructions](../../flowsis/benchmarks/README.md#youtube-vis-2021)
+  produce one hashed, video-disjoint snapshot for YOLO26m-seg and D-FINE-seg-M
+  with an optional native FlowSIS view. Both views preserve split membership and
+  mask geometry and share one set of frame bytes through hard links to the
+  extracted release. Keep the snapshot and extracted frames on the same
+  filesystem. Synthetic coverage includes overlaps, empty frames, persistent
+  track IDs, and a clip loaded by the FlowSIS temporal training dataset.
+- **Verified on a fixture.** YOLO26n-seg and D-FINE-seg-N each completed one
+  CPU epoch and wrote a selected checkpoint after shared validation. This
+  verifies the training path. The full dataset and medium checkpoints remain
+  untested.
+- **Remaining for training.** Import the official archives and verify split
+  counts, class coverage and sampling cadence. Run short pilots, then train
+  the medium baselines and the FlowSIS detector, base and refiner. Record
+  dataset ID, initial checkpoints, pretraining data, prompt-bank version,
+  budget and seeds. Select checkpoints using validation and reserve test for
+  the final protocol.
+- **Remaining for video evaluation.** Export score, class, mask and persistent
+  ID for each predicted track. Use the saved source video/category IDs and
+  original frame order to assemble YouTube-VIS results. Add ByteTrack to both
+  frame-based baselines and run MinVIS-R50 as the first online research baseline.
+  Report official video AP, per-frame mask AP, identity switches during
+  continuous visibility, and end-to-end latency and peak memory on shared
+  hardware. Compare the FlowSIS refiner on and off with detections and
+  associations fixed. For OVIS report full-split AP plus a diagnostic on
+  overlapping instances that remain visible.
+
 ## Findings
 
 ### Matched external-baseline development comparison
@@ -233,6 +266,112 @@ synthetic videos are required. Add separately captured sessions for a credible
 held-out comparison. Report class-aware mask AP, one-to-one matched Dice with
 misses, and spill onto neighboring tools alongside target recall. Full-video
 identity and recovery claims require reviewed multi-track intervals.
+
+#### December 18 paper direction and first architectural experiments
+
+Prioritize efficient instance-mask separation for visually similar objects in
+cluttered scenes, with sterile processing as the motivating application.
+The v3 audit found merged masks despite separately localized detector boxes,
+and the completed capacity experiments failed to improve separation over
+continued training. Native-grid temporal gains over base were small and the
+recurrence-specific gains varied across seeds. These findings motivate a
+specific mask-generation contribution and a secondary temporal evaluation.
+
+The research hypothesis is that supplying a mask decoder with the spatial
+relationship and evidence of competing instances improves pixel ownership
+while retaining fine visible details and the efficiency of a shared image
+encoder. Prior controls should include the inter-instance repulsion supervision
+from [MDQE](https://arxiv.org/abs/2303.14395), instance-relative coordinates
+from [CondInst](https://www.ecva.net/papers/eccv_2020/papers/123460273.pdf), and
+the existing query-local and stronger box-prior approaches. Related work also
+includes [instance-unique queries](https://arxiv.org/abs/2210.00911) and the
+August 2026 [topology-aware surgical-instrument query selection preprint](https://arxiv.org/abs/2608.11607),
+which learns a structured subset of fixed candidate masks. The candidate
+FlowSIS contribution should learn to correct the masks themselves using the
+target query's spatial coordinates and the evidence of other queries.
+Evaluate a lightweight residual with an own-query-only control, alongside
+repulsion supervision alone and their combination. Establish the distinct
+effect of the proposed mechanism before claiming methodological novelty.
+
+- [ ] Start with the v3 frozen detector and foundation. Use the saved
+  four-epoch continued heads as historical controls, and train the repulsion,
+  query-relative and competitor-aware variants at the same update budget. Measure
+  class-independent one-to-one mask quality, merged scenes, neighbor spill,
+  target recall and class-aware mask AP, with single-tool and latency controls.
+  Replicate the capacity-matched relative and competitor variants with seed 43
+  before testing the two decoder-and-repulsion combinations with seed 42.
+  - Implemented the independent controls and competitor-aware candidate in the base trainer.
+    `--neighbor-repulsion-weight 0.25` adds negative BCE, normalized by the
+    visible pixels belonging exclusively to other annotated tools in the
+    image, to the existing per-object/per-image loss. It applies to real
+    scenes and overlap augmentation, with zero contribution from single-tool
+    images. This is a lightweight adaptation of inter-instance repulsion.
+    `--head-expansion relative` adds a zero-initialized mask-logit residual
+    with an eight-channel shared appearance projection and query-conditioned
+    coefficients for signed and squared box-relative x/y coordinates.
+    A fifth spatial basis uses its own initial foreground probability,
+    weighted by smooth box proximity and detector confidence. The
+    residual operates at half mask-grid resolution and is upsampled into the
+    original logits, including pixels outside the box.
+    `--head-expansion competitor` uses the same architecture and
+    parameter count, replacing the fifth basis with own support minus the
+    strongest other query's support at each pixel. The strongest other
+    query excludes the target itself, and invalid boxes contribute zero.
+    Support is computed from the unrefined logits without gradient feedback.
+    Both heads learn how to use this spatial evidence through the
+    query-conditioned appearance projection and start with the same
+    foundation predictions. The previous four-basis relative checkpoints
+    remain loadable.
+  - The original augmentation pipeline seeded the sampler but did not pass
+    its generator to several random transforms. For the new arms,
+    `--seeded-augmentations` seeds a separate augmentation stream per
+    dataloader worker, pairing the augmented inputs across runs while
+    retaining fresh draws across epochs. Train a fresh seed-42 continuation
+    with this option for the paired control; the previous continuation
+    checkpoints remain independent historical references from the same
+    augmentation distribution. At seed 43, the two new spatial heads are
+    paired with each other and the previous continuation is historical.
+  - Run the matched experiment from the repository root:
+
+    ```bash
+    root=outputs/experiments/combined-unseen-tool-v3
+    bash experiments/run_instance_separation_suite.sh \
+      ../flowsis-data/exports/combined-unseen-tool-v3 \
+      "$root"
+    ```
+
+    The runner validates the saved continuation arguments, four epochs and
+    frozen detector, evaluates the original and continued checkpoints, then
+    trains and evaluates each new variant. The comparison reports accepted
+    mask AP50, matched Dice, multi-tool class-independent Dice (optimal
+    one-to-one assignment at full target resolution with misses scored zero),
+    merged scenes (any accepted mask covers at least 50% of two targets),
+    neighboring-tool spill, visible-pixel recall and timings. The separation
+    metrics are also available per multi-tool capture. Each seed gets its own
+    incremental comparison JSON. Eight new four-epoch runs are planned:
+    fresh continuation, repulsion, relative and competitor at seed 42;
+    relative and competitor at seed 43; then relative+repulsion and
+    competitor+repulsion at seed 42. The earlier
+    capacity runs took 81–87 minutes apiece; budget approximately 12–14 hours
+    and 6–7 GiB for checkpoints. Full GPU experiments are pending.
+- [ ] Increase real multi-tool capture diversity, including repeated instances
+  of one class, similar classes, separated/touching/occluding tools and multiple
+  simultaneous tools. The 40 v3 multi-tool validation stills represent only
+  four independent captures. Freeze independent evaluation groups and retain
+  the unseen-tool test for the final selected recipe.
+- [ ] Prepare an RGB-only [T-LESS](https://cmp.felk.cvut.cz/t-less/) benchmark
+  using the existing [BOP 2D segmentation protocol](https://bop.felk.cvut.cz/challenges/bop-challenge-2022/).
+  Train the baseline and proposed head separately on the same permitted
+  training inputs and class vocabulary. Report standard mask AP and a
+  predefined clutter/occlusion analysis, using the same evaluation and compute
+  budget. This tests the spatial architecture on visually similar industrial
+  objects beyond surgical instruments. For a full video contribution, add
+  multi-instance track output and official OVIS evaluation; YouTube-VIS is
+  useful as a complementary general-purpose benchmark.
+- [ ] Before claiming real-time operation, measure batch-one end-to-end speed,
+  including detection, mask generation, optional flow, and association at the
+  intended input resolution and different instance counts. Use matched
+  external baselines, repeated seeds and capture-level uncertainty.
 
 ### P0 Establish the evaluation surface
 
@@ -1150,6 +1289,226 @@ See the [multi-tool report](../../outputs/experiments/instance-separation/query-
 and [single-tool report](../../outputs/experiments/instance-separation/query-local-seed42/single-tool.json).
 Their evaluated cohort fingerprints are `ff8fbd8496d4b05f` and
 `e4ce3589fd79c9eb`, respectively.
+
+#### December 17 unseen-tool-v3 separation diagnostic
+
+The fresh v3 foundation checkpoint was scored on all 40 multi-tool validation
+stills (80 targets, four held-out capture groups). Two accepted queries were
+available in 36 images. In 22 images an accepted mask covered at least half
+of both annotated instances. Of these 22 images, 19 had two distinct boxes
+localized to their respective tools at IoU ≥ 0.5. Even spatially separated
+tools produced near-identical masks. Keeping the matched, accepted masks and
+correcting their labels raised matched Dice from 37.68% to 64.27%; optimizing
+one-to-one assignment independently of class reached 68.36%.
+
+The CPU controls reused the detector outputs across all arms. All 40 multi-tool
+stills and a 14-still single-tool control sampled across available class/capture
+groups were scored at the saved 0.5 thresholds. Mask metrics use the historical
+640-pixel evaluation grid. The stronger prior multiplies the saved strength
+0.485 by four; hard clipping to the expanded detector box is a diagnostic.
+
+| Condition | Multi-tool matched Dice | Class-independent optimal Dice | Neighbor spill | Images with merged masks | Single-tool matched Dice |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 37.68% | 68.36% | 31.43% | 22 | 81.23% |
+| Stronger box prior | 39.80% | 72.37% | 20.38% | 15 | 81.17% |
+| Oracle text | 37.88% | 68.76% | 31.14% | 22 | 81.23% |
+| No text | 37.24% | 67.61% | 32.28% | 24 | 81.23% |
+| Hard expanded-box clipping | 42.31% | 76.39% | 10.09% | 10 | 81.23% |
+
+With disjoint GT boxes, clipping reduced merged scenes from 8/16 to 1/16;
+with intersecting boxes, it reduced them from 14/24 to 9/24. This motivates
+learned per-pixel spatial conditioning and neighbor exclusion. The v3 training
+split has only 115 real multi-tool stills from 17 samples (about 8.1% of draws
+under the existing sample-balanced sampler, prior to synthetic augmentation).
+There are no annotated multi-tool training videos. Repeat the earlier
+query-local arm on v3 using the existing seed-42 foundation as the matched
+control. Then compare a neighbor-mask repulsion objective inspired by
+[MDQE](https://arxiv.org/abs/2303.14395), and a relative-coordinate mask head
+inspired by [CondInst](https://www.ecva.net/papers/eccv_2020/papers_ECCV/papers/123460273.pdf).
+Use all other visible annotated tools as negatives, excluding any shared
+annotation pixels, because leakage also occurs between disjoint boxes.
+Evaluate accepted class-independent mask quality, spill, visible-pixel recall,
+matched Dice, and latency, stratified by capture and box overlap.
+Consider mask-aware query matching inspired by
+[Mask DINO](https://arxiv.org/abs/2206.02777) and, subsequently, test the selected
+architecture on [OVIS](https://arxiv.org/abs/2102.01558).
+
+The controls used revision `1e2748b` with local changes, the v3 foundation
+seed-42 base, and the export fingerprint recorded in its `dataset_audit.json`.
+The diagnostic scripts and per-image results are preserved in
+[audit output](../../outputs/experiments/combined-unseen-tool-v3/audit-multitool-foundation/).
+Run from the repository root with the FlowSIS environment active:
+
+```bash
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 python \
+  outputs/experiments/combined-unseen-tool-v3/audit-multitool-foundation/controls.py
+```
+
+The trained query-local replication and the new loss/architecture ablations
+are pending.
+
+#### Unseen-tool-v3 capacity and native-grid results, December 18
+
+The seed-42 capacity run completed, with the detector frozen and identical
+localization counts across all arms. Continued training, the integrated
+residual and the wider head scored 81.33%, 81.38% and 81.24% whole-validation
+matched Dice respectively, versus 80.92% for the original. Multi-tool Dice
+was 38.74%, 38.97% and 39.32%, versus 37.40% originally. Neighbor spill on
+localized multi-tool masks was 30.72%, 33.13% and 31.34%, versus 31.89%
+originally. Capacity expansion has so far provided little benefit over the
+continued control and the residual's spill increased, reversing the previous
+matched-data spill improvement. See
+[capacity seed 42](../../outputs/experiments/combined-unseen-tool-v3/capacity-seed42/comparison.json).
+
+Both seed-43 capacity expansions completed. All six training arms across both
+seeds finished four epochs and satisfy the detector guardrails. SHA-256
+verification found identical detector weights in the original and all six
+selected capacity checkpoints. The full-validation scores cover 1,902 targets
+in 1,863 images, with 80 multi-tool targets from four capture groups.
+
+| Model | Overall Dice, 42 | Overall Dice, 43 | Multi-tool Dice, 42 | Multi-tool Dice, 43 | Neighbor spill, 42 | Neighbor spill, 43 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 80.92% | 80.92% | 37.40% | 37.40% | 31.89% | 31.89% |
+| Continued | 81.33% | 81.19% | 38.74% | 39.71% | 30.72% | 30.54% |
+| Residual | 81.38% | 81.31% | 38.97% | 39.88% | 33.13% | 30.63% |
+| Wide | 81.24% | 81.34% | 39.32% | 39.28% | 31.34% | 31.56% |
+
+The capacity expansions differ from continued training by at most 0.16 Dice
+points overall and 0.58 points in multi-tool Dice. The residual and wider
+heads both increase neighbor spill relative to continued training at both
+seeds. Every arm has 42 correctly localized matches, 30 wrong-class box
+targets and seven missing-box targets in the multi-tool cohort. The primary
+instance-separation problem persists, so continue the supervised neighbor
+exclusion and spatial conditioning experiments. See
+[capacity seed 43](../../outputs/experiments/combined-unseen-tool-v3/capacity-seed43/comparison.json).
+
+A shared-detector CPU replay of all 40 multi-tool stills confirmed the mask
+merging issue after capacity training. The optimal class-independent score
+uses one-to-one accepted-mask assignment, and a merged image contains at
+least one accepted mask covering at least half of both annotated tools.
+
+| Head | Merged images, 42 | Merged images, 43 | Class-independent Dice, 42 | Class-independent Dice, 43 |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 22/40 | 22/40 | 68.36% | 68.36% |
+| Continued | 24/40 | 22/40 | 70.16% | 70.98% |
+| Residual | 25/40 | 23/40 | 69.97% | 71.33% |
+| Wide | 25/40 | 23/40 | 70.72% | 70.59% |
+
+The expansions actually merge one additional scene relative to the continued
+head in each seed. The original stronger-box-prior control reduced this count
+from 22 to 15. Keep the continued head as the compute-matched reference and
+prioritize explicit spatial/instance discrimination. See the
+[repeat audit](../../outputs/experiments/combined-unseen-tool-v3/audit-multitool-foundation/capacity-controls.json).
+Reproduce it from the repository root with:
+
+```bash
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 python \
+  outputs/experiments/combined-unseen-tool-v3/audit-multitool-foundation/capacity-controls.py
+```
+
+The seed-42 native-grid comparison scored 1,645 frames across four recordings
+with no recording or capture overlap with training. The shared-selection
+protocol reports:
+
+| Cohort | Frames | Base Dice | Continued | Current-frame | Recurrent |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All | 1,645 | 83.65% | 84.15% | 84.01% | 84.02% |
+| Observed | 1,398 | 94.01% | 94.62% | 93.36% | 93.38% |
+| Detector miss | 214 | 28.45% | 28.41% | 35.50% | 35.42% |
+| Selection miss | 33 | 2.56% | 2.50% | 2.56% | 2.55% |
+
+At seed 42 the refiners improve native-grid masks on detector-miss frames and
+reduce Dice on observed frames. Recurrence contributes essentially zero
+additional Dice across the full cohort. The seed-43 native-grid comparison
+used identical frame keys, event categories, selected queries, tracks and base
+scores, and has the following results:
+
+| Cohort | Frames | Base Dice | Continued | Current-frame | Recurrent |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All | 1,645 | 83.65% | 83.95% | 84.18% | 84.46% |
+| Observed | 1,398 | 94.01% | 94.24% | 93.72% | 94.36% |
+| Detector miss | 214 | 28.45% | 29.24% | 34.43% | 32.41% |
+| Selection miss | 33 | 2.56% | 2.63% | 2.59% | 2.60% |
+
+Native-grid recurrence improved over the original base by 0.38 and 0.81
+Dice points at seeds 42 and 43, and over current-frame correction by 0.007
+and 0.28 points. The recording-weighted recurrence-minus-current gains are
+−0.022 and +0.24 points. Seed 43 improves all four recordings over the original
+base; seed 42 improves two. The earlier resized-mask, tracked protocol gave
+recurrence-minus-current changes of +0.07 and −0.61 points, respectively.
+The ranking is sensitive to the evaluation protocol, so retain the native
+grid and shared selection when comparing mask architectures. The earlier
+matched-data native-grid comparison found both refiners below the base.
+
+Both seeds show refinement gains during actual detector misses. Recurrence
+trails current-frame refinement on this event cohort by 0.08 and 2.02 points,
+respectively, despite its seed-42 advantage in the synthetic drop probe.
+Actual misses include incorrect classification and localization. At seed 43,
+recurrence improves the observed masks by 0.35 points over base, and leads
+current-frame correction by 0.64 points. Current-frame refinement reduces
+observed Dice at both seeds. There are 41 scored gap events, 39 recoveries and
+no reviewed empty exits. See the
+[seed-42 native-grid comparison](../../outputs/experiments/combined-unseen-tool-v3/aligned-seed42/comparison.json)
+and [seed-43 comparison](../../outputs/experiments/combined-unseen-tool-v3/aligned-seed43/comparison.json).
+
+##### P1 Learn when mask refinement is beneficial
+
+Both v3 refiner pairs used the refined-mask fallback for unconfirmed or stale
+track selections. It fired on 23 of 1,645 validation frames (six without a
+selection and 17 stale selections). On those same frames with matched runtime
+selections, the native-grid raw base Dice was 89.22%, versus 88.69% and 89.58%
+for recurrent masks at seeds 42 and 43. This fixed-selection replay measures
+the existing candidates. The fallback primarily repairs selection failures.
+The recurrent training runs did not use the learned history-reliability gate.
+
+The native-grid results motivate learning how strongly to refine each current
+observation. An oracle choosing the better existing base or recurrent mask
+would score 84.73% Dice, compared with 83.65% for the shared-selection base
+and 84.02% for recurrence. A diagnostic rule using the ground-truth observed
+event category to retain the base and the refined mask otherwise would reach
+84.55%. At seed 43, the two-candidate oracle reaches 84.61%, versus 84.46% for
+recurrence alone. The same ground-truth event rule reaches 84.16%, because
+recurrence also helps observed frames in that seed. This motivates a learned
+quality estimate that accounts for both observation reliability and the
+predicted value of the correction. These are fixed-output estimates of
+headroom using validation labels.
+
+- [ ] Compare an unconditionally refined mask, a detector-confidence threshold
+  control, and a learned gate that scales the residual correction between the
+  current base and refined masks. Keep the startup/stale-selection fallback
+  and training budget matched. Use the refiner's existing missing-observation
+  path when a usable current base mask is unavailable.
+- [ ] Train the gate with supervised base-mask quality and refinement gain on
+  training clips. Consider detector confidence/class ambiguity, query and mask
+  features, mask uncertainty, observation age and current/history agreement.
+  Preserve an already accurate base mask with a retention loss. Detector
+  confidence alone can be high for an incorrect or merged instance mask.
+- [ ] Compare current-frame and recurrent versions of the gated correction.
+  Use native-grid evaluation on independent captures, including observed
+  targets, detector and selection misses, recovery, and multi-tool scenes.
+  Report paired mask changes, confidence calibration, recording-weighted Dice,
+  mask spill, visible-pixel recall and latency across seeds. Reserve the
+  unseen-tool test cohort for the selected recipe.
+
+The objective is a learned, base-preserving refinement that applies substantial
+corrections when warranted and attenuates corrections on already good masks.
+See the [native-grid frame scores](../../outputs/experiments/combined-unseen-tool-v3/aligned-seed42/frames.csv)
+and [runtime selection diagnostics](../../outputs/experiments/combined-unseen-tool-v3/history-seed42/eval-recurrent/runtime_diagnostics.csv).
+
+Seed 43 continued training completed all four epochs (epoch 3 selected).
+The first residual attempt stopped during epoch 1 at the second WSL
+system-memory OOM at 22:38 EST on December 17, 2026, before writing an epoch
+checkpoint. It was restarted from the original foundation and the interrupted
+logs were archived. Both seed-43 capacity and native-grid reports completed
+by 02:00 EST on December 18. The complete v3 suite used validation only,
+reserving the unseen-tool split. The v3 runs used torch 2.15.0/CUDA 13.2,
+whereas the earlier matched-data capacity runs used torch 2.12.1/CUDA 13.0.
+The changed cohort, taxonomy and software environment constrain causal
+attribution of differences between the two campaigns. The run resumed with:
+
+```bash
+bash outputs/experiments/combined-unseen-tool-v3/resume-capacity43.sh
+```
 
 For each run, add the hypothesis, status, exact command, code revision, dataset
 fingerprint and split, seed, checkpoint paths, matched baselines, results by
